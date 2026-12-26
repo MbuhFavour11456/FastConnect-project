@@ -5,7 +5,8 @@
   "scripts": {
     "test": "node --test test/worker.test.js",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "admin:create": "node scripts/create-admin.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

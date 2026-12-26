@@ -14,13 +14,12 @@
 			<span class="brand-mark">F</span>
 			<span class="brand-name">FastConnect</span>
 		</a>
-		<span class="network-state">Order status</span>
+		<a class="quiet-link" href="index.html">View bundles</a>
 	</header>
 
 	<main class="tenant-main narrow">
-		<p class="eyebrow">Development order</p>
 		<h1>Check order status.</h1>
-		<p class="lead">Enter the order reference from the test order page.</p>
+		<p class="lead">Enter the order reference from checkout.</p>
 
 		<section class="surface">
 			<form id="status-form" class="form-stack">
@@ -31,7 +30,7 @@
 				<label class="field">
 					Device address
 					<input id="device-mac" name="mac" type="text" autocomplete="off" maxlength="17" required>
-					<span class="field-hint">This must match the device address used for the test order.</span>
+					<span class="field-hint">Use the same device that you used when choosing your bundle.</span>
 				</label>
 				<button class="button full" type="submit">Check status</button>
 				<p id="status-message" class="form-message" role="status" aria-live="polite"></p>
@@ -47,7 +46,7 @@
 					<strong id="order-amount"></strong>
 				</div>
 				<div class="summary-row">
-					<span>Sandbox payment</span>
+					<span>Payment</span>
 					<strong id="payment-status">Not started</strong>
 				</div>
 				<div id="subscription-details">
@@ -63,14 +62,8 @@
 			</div>
 		</section>
 
-		<div class="inline-note">
-			<span>
-				This development status page verifies Fapshi sandbox payments only. It does not provide Wi-Fi access.
-			</span>
-		</div>
-
 		<nav class="page-links">
-			<a class="quiet-link" href="index.html">View plans</a>
+			<a class="quiet-link" href="wifi-login.html">Wi-Fi sign in</a>
 			<a class="quiet-link" href="help.html">Get help</a>
 		</nav>
 	</main>

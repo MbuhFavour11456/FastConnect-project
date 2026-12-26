@@ -9,34 +9,28 @@
 </head>
 
 <body>
+	<a class="skip-link" href="#main-content">Skip to content</a>
 	<header class="tenant-header">
 		<a class="brand" href="index.html">
 			<span class="brand-mark">F</span>
 			<span class="brand-name">FastConnect</span>
 		</a>
-		<nav class="page-links" aria-label="Account navigation"><a class="quiet-link" href="account.html">Sign in / Create account</a><span class="network-state">Development preview</span></nav>
+		<nav class="page-links" aria-label="Customer navigation">
+			<a class="quiet-link" href="wifi-login.html">Wi-Fi sign in</a>
+			<a class="quiet-link" href="account.html">Account sign in</a>
+		</nav>
 	</header>
 
-	<main class="tenant-main">
-		<p class="eyebrow">Welcome to your compound Wi-Fi</p>
+	<main id="main-content" class="tenant-main">
 		<h1>Choose your connection.</h1>
-		<p class="lead">
-			Choose a plan. Payments are disabled in this development version.
-		</p>
+		<p class="lead">Choose a bundle to continue. You can sign in or create an account when you select a plan.</p>
 
 		<p id="plans-message" class="form-message" role="status" aria-live="polite"></p>
 		<section id="plan-grid" class="plan-grid" aria-label="Internet plans" aria-live="polite"></section>
 
-		<div class="inline-note">
-			<span>
-				<strong>Development version:</strong>
-				Payments and Wi-Fi access are not enabled here.
-			</span>
-		</div>
-
 		<nav class="page-links" aria-label="Help links">
-			<a class="quiet-link" href="status.html">Check connection status</a>
-			<a class="quiet-link" href="help.html">Help &amp; payment guidance</a>
+			<a class="quiet-link" href="status.html">Check an order</a>
+			<a class="quiet-link" href="help.html">Help</a>
 		</nav>
 	</main>
 	<script src="assets/app.js" defer></script>

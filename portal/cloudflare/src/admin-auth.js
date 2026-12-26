@@ -1,3 +1,5 @@
+import { createCustomerPasswordHash } from "./customer-auth.js";
+
 const jsonHeaders = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store",
@@ -66,6 +68,74 @@ function isValidUsername(value) {
 
 function isValidPassword(value) {
   return typeof value === "string" && value.length >= 12 && value.length <= 256;
+}
+
+function validCustomerUsername(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}$/.test(value);
+}
+
+function validCustomerEmail(value) {
+  return typeof value === "string" &&
+    value.length <= 254 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function createTemporaryCustomerPassword() {
+  return crypto.randomUUID().replaceAll("-", "");
+}
+
+function createCustomerUsername(fullName) {
+  const prefix = fullName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 20) || "member";
+  return `${prefix}-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`;
+}
+
+const wifiCredentialAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+
+function createShortWifiCredential() {
+  const limit = Math.floor(256 / wifiCredentialAlphabet.length) * wifiCredentialAlphabet.length;
+  let credential = "";
+  while (credential.length < 5) {
+    for (const byte of crypto.getRandomValues(new Uint8Array(8))) {
+      if (byte >= limit) continue;
+      credential += wifiCredentialAlphabet[byte % wifiCredentialAlphabet.length];
+      if (credential.length === 5) break;
+    }
+  }
+  return credential;
+}
+
+async function createWifiCredentials(db) {
+  let wifiUsername = "";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    wifiUsername = createShortWifiCredential();
+    const existing = await db.prepare(
+      `SELECT 1 AS used FROM customer_wifi_credentials WHERE username = ? COLLATE NOCASE
+       UNION ALL
+       SELECT 1 AS used FROM pending_subscription_wifi_credentials WHERE username = ? COLLATE NOCASE
+       UNION ALL
+       SELECT 1 AS used FROM subscription_wifi_credentials WHERE username = ? COLLATE NOCASE
+       UNION ALL
+       SELECT 1 AS used FROM guest_wifi_credentials WHERE username = ? COLLATE NOCASE
+       UNION ALL
+       SELECT 1 AS used FROM household_wifi_credentials WHERE username = ? COLLATE NOCASE
+       LIMIT 1`,
+    ).bind(wifiUsername, wifiUsername, wifiUsername, wifiUsername, wifiUsername).first();
+    if (!existing) break;
+    wifiUsername = "";
+  }
+  if (!wifiUsername) {
+    throw new Error("Could not generate an available Wi-Fi username");
+  }
+
+  const wifiPassword = createShortWifiCredential();
+  const passwordHash = await createCustomerPasswordHash(wifiPassword);
+  return { wifiUsername, wifiPassword, passwordHash };
 }
 
 async function readJson(request) {
@@ -251,77 +321,6 @@ async function recordFailedLogin(db, attemptKey, now) {
     .run();
 }
 
-async function setupFirstAdmin(request, env, db) {
-  if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
-  if (typeof env.ADMIN_SETUP_TOKEN !== "string" || env.ADMIN_SETUP_TOKEN.length < 32) {
-    return jsonResponse({ error: "Administrator setup is not enabled" }, 503);
-  }
-  const body = await readJson(request);
-  if (
-    !body ||
-    typeof body.setupToken !== "string" ||
-    body.setupToken.length < 32 ||
-    body.setupToken.length > 256 ||
-    !isValidUsername(body.username) ||
-    !isValidPassword(body.password) ||
-    typeof body.fullName !== "string" ||
-    body.fullName.trim().length < 1 ||
-    body.fullName.trim().length > 120
-  ) {
-    return jsonResponse(
-      { error: "Provide a valid setup token, username, name, and password of at least 12 characters" },
-      400,
-    );
-  }
-
-  const existingAdmins = await db
-    .prepare("SELECT COUNT(*) AS total FROM admins")
-    .first();
-  if (existingAdmins.total > 0) {
-    return jsonResponse({ error: "Administrator setup is already complete" }, 409);
-  }
-
-  const expectedToken = await hmac(env.ADMIN_SETUP_TOKEN, "fastconnect-admin-setup");
-  const suppliedToken = await hmac(body.setupToken, "fastconnect-admin-setup");
-  if (!constantTimeEqual(expectedToken, suppliedToken)) {
-    return jsonResponse({ error: "Administrator setup is unavailable or the token is invalid" }, 403);
-  }
-
-  const passwordHash = await passwordRecord(body.password);
-  const adminId = crypto.randomUUID();
-  const results = await db.batch([
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO admins (id, username, password_hash, full_name, role)
-         SELECT ?, ?, ?, ?, 'admin'
-         WHERE NOT EXISTS (SELECT 1 FROM admins)`,
-      )
-      .bind(
-        adminId,
-        body.username.toLowerCase(),
-        passwordHash,
-        body.fullName.trim(),
-      ),
-    db
-      .prepare(
-        `INSERT INTO audit_logs (id, actor, action, details)
-         SELECT ?, ?, 'admin_account_created', ?
-         WHERE EXISTS (SELECT 1 FROM admins WHERE id = ?)`,
-      )
-      .bind(
-        crypto.randomUUID(),
-        body.username.toLowerCase(),
-        JSON.stringify({ method: "one-time-setup" }),
-        adminId,
-      ),
-  ]);
-  if (Number(results[0]?.meta?.changes ?? results[0]?.changes ?? 0) !== 1) {
-    return jsonResponse({ error: "Administrator setup is already complete" }, 409);
-  }
-
-  return jsonResponse({ created: true }, 201);
-}
-
 async function login(request, env, db) {
   if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
   const body = await readJson(request);
@@ -467,6 +466,7 @@ async function changeAdminPassword(request, env, db) {
 async function adminOverview(request, env, db) {
   const admin = await authenticatedAdmin(request, env, db);
   if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+  const now = new Date().toISOString();
   const [orders, devices, subscriptions, payments] = await Promise.all([
     db
       .prepare(
@@ -484,8 +484,11 @@ async function adminOverview(request, env, db) {
       .first(),
     db
       .prepare(
-        `SELECT COUNT(*) AS total FROM subscriptions WHERE status = 'active'`,
+        `SELECT COUNT(*) AS total
+         FROM subscriptions
+         WHERE status = 'active' AND started_at <= ? AND expires_at > ?`,
       )
+      .bind(now, now)
       .first(),
     db
       .prepare(
@@ -572,6 +575,7 @@ async function listAdminDevices(request, env, db) {
 async function listAdminSubscriptions(request, env, db) {
   const admin = await authenticatedAdmin(request, env, db);
   if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+  const now = new Date().toISOString();
   const { results } = await db
     .prepare(
       `SELECT subscriptions.id,
@@ -592,7 +596,11 @@ async function listAdminSubscriptions(request, env, db) {
   return jsonResponse({
     subscriptions: results.map((subscription) => ({
       id: subscription.id,
-      status: subscription.status,
+      status: subscription.status === "active" && subscription.started_at > now
+        ? "scheduled"
+        : subscription.status === "active" && subscription.expires_at <= now
+          ? "expired"
+          : subscription.status,
       startedAt: subscription.started_at,
       expiresAt: subscription.expires_at,
       deviceName: subscription.device_name,
@@ -1075,19 +1083,25 @@ async function listAdminCustomers(request, env, db) {
   if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
 
   const { results } = await db.prepare(
-    `SELECT id, email, full_name, phone_number, status, email_verified_at, created_at
+    `SELECT customers.id, customers.username, customers.email, customers.full_name,
+            customers.phone_number, customers.status, customers.email_verified_at,
+            customers.created_at, customer_wifi_credentials.username AS wifi_username
      FROM customers
-     ORDER BY created_at DESC, id DESC
+     LEFT JOIN customer_wifi_credentials
+       ON customer_wifi_credentials.customer_id = customers.id
+     ORDER BY customers.created_at DESC, customers.id DESC
      LIMIT 100`,
   ).all();
 
   return jsonResponse({
     customers: results.map((customer) => ({
       id: customer.id,
+      username: customer.username,
       email: customer.email,
       fullName: customer.full_name,
       phoneNumber: customer.phone_number,
       status: customer.status,
+      wifiUsername: customer.wifi_username,
       emailVerified: Boolean(customer.email_verified_at),
       createdAt: customer.created_at,
     })),
@@ -1100,8 +1114,9 @@ async function listAdminHouseholds(request, env, db) {
 
   const { results } = await db.prepare(
     `SELECT households.id, households.name, households.status, households.created_at,
-            customers.email AS owner_email, customers.full_name AS owner_name,
-            (SELECT COUNT(*) FROM household_memberships
+            customers.username AS owner_username, customers.email AS owner_email,
+            customers.full_name AS owner_name,
+            (SELECT COUNT(*) FROM household_wifi_credentials
              WHERE household_id = households.id AND status = 'active') AS active_members,
             (SELECT COUNT(*) FROM household_memberships
              WHERE household_id = households.id AND status IN ('pending', 'invited')) AS pending_members
@@ -1116,11 +1131,274 @@ async function listAdminHouseholds(request, env, db) {
       id: household.id,
       name: household.name,
       status: household.status,
-      owner: { name: household.owner_name, email: household.owner_email },
+      owner: {
+        name: household.owner_name,
+        username: household.owner_username,
+        email: household.owner_email,
+      },
       activeMembers: household.active_members,
       pendingMembers: household.pending_members,
       createdAt: household.created_at,
     })),
+  });
+}
+
+async function listAdminHouseholdWifiCredentials(request, env, db, householdId) {
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+  const household = await db.prepare(
+    "SELECT id FROM households WHERE id = ? AND status = 'active'",
+  ).bind(householdId).first();
+  if (!household) return jsonResponse({ error: "Active household not found." }, 404);
+
+  const { results } = await db.prepare(
+    `SELECT id, member_name, username, status, created_at, revoked_at
+     FROM household_wifi_credentials
+     WHERE household_id = ?
+     ORDER BY created_at DESC, id DESC
+     LIMIT 200`,
+  ).bind(householdId).all();
+  return jsonResponse({
+    members: results.map((member) => ({
+      id: member.id,
+      name: member.member_name,
+      username: member.username,
+      status: member.status,
+      createdAt: member.created_at,
+      revokedAt: member.revoked_at,
+    })),
+  });
+}
+
+async function createAdminHouseholdWifiCredential(request, env, db, householdId) {
+  if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+
+  const body = await readJson(request);
+  const memberName = typeof body?.memberName === "string"
+    ? body.memberName.trim().replace(/\s+/g, " ")
+    : "";
+  if (memberName.length < 2 || memberName.length > 100) {
+    return jsonResponse({ error: "Enter the family member's name." }, 400);
+  }
+  const household = await db.prepare(
+    "SELECT id FROM households WHERE id = ? AND status = 'active'",
+  ).bind(householdId).first();
+  if (!household) return jsonResponse({ error: "Active household not found." }, 404);
+
+  const credentials = await createWifiCredentials(db);
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const results = await db.batch([
+    db.prepare(
+      `INSERT INTO household_wifi_credentials
+         (id, household_id, member_name, username, password_hash, created_by_admin_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(id, householdId, memberName, credentials.wifiUsername, credentials.passwordHash, admin.id, now),
+    db.prepare(
+      `INSERT INTO account_audit_logs
+         (id, actor_type, actor_id, action, details, created_at)
+       SELECT ?, 'admin', ?, 'household_wifi_credential_issued', ?, ?
+       WHERE EXISTS (SELECT 1 FROM household_wifi_credentials WHERE id = ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      admin.id,
+      JSON.stringify({ householdId, householdWifiCredentialId: id, memberName, wifiUsername: credentials.wifiUsername }),
+      now,
+      id,
+    ),
+  ]);
+  if (Number(results[0]?.meta?.changes ?? results[0]?.changes ?? 0) !== 1) {
+    throw new Error("Household Wi-Fi credentials were not created");
+  }
+
+  return jsonResponse({
+    created: true,
+    member: { id, name: memberName, status: "active" },
+    credentials: { wifiUsername: credentials.wifiUsername, wifiPassword: credentials.wifiPassword },
+    routerConnected: false,
+    message: "Family Wi-Fi login created. Save the credentials now; they will not be shown again. No FastConnect website account was created. Live Wi-Fi access still requires router integration.",
+  }, 201);
+}
+
+async function revokeAdminHouseholdWifiCredential(request, env, db, credentialId) {
+  if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+
+  const now = new Date().toISOString();
+  const result = await db.prepare(
+    `UPDATE household_wifi_credentials
+     SET status = 'revoked', revoked_at = ?
+     WHERE id = ? AND status = 'active'`,
+  ).bind(now, credentialId).run();
+  if (Number(result?.meta?.changes ?? result?.changes ?? 0) !== 1) {
+    const existing = await db.prepare(
+      "SELECT status FROM household_wifi_credentials WHERE id = ?",
+    ).bind(credentialId).first();
+    if (!existing) return jsonResponse({ error: "Family Wi-Fi login not found." }, 404);
+    return jsonResponse({ error: "Family Wi-Fi login is already revoked." }, 409);
+  }
+
+  await db.prepare(
+    `INSERT INTO account_audit_logs
+       (id, actor_type, actor_id, action, details, created_at)
+     VALUES (?, 'admin', ?, 'household_wifi_credential_revoked', ?, ?)`,
+  ).bind(
+    crypto.randomUUID(),
+    admin.id,
+    JSON.stringify({ householdWifiCredentialId: credentialId }),
+    now,
+  ).run();
+  return jsonResponse({
+    revoked: true,
+    routerConnected: false,
+    message: "Family Wi-Fi login revoked. Any existing router session cannot be disconnected until router integration is connected.",
+  });
+}
+
+async function createAdminGuestWifiCredentials(request, env, db, householdId) {
+  if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+
+  const body = await readJson(request);
+  const guestName = typeof body?.guestName === "string"
+    ? body.guestName.trim().replace(/\s+/g, " ")
+    : "";
+  const durationDays = Number(body?.durationDays);
+  if (
+    guestName.length < 2 ||
+    guestName.length > 100 ||
+    !Number.isInteger(durationDays) ||
+    durationDays < 1 ||
+    durationDays > 5
+  ) {
+    return jsonResponse({ error: "Enter the guest's name and choose 1 to 5 days of access." }, 400);
+  }
+
+  const household = await db.prepare(
+    "SELECT id FROM households WHERE id = ? AND status = 'active'",
+  ).bind(householdId).first();
+  if (!household) return jsonResponse({ error: "Active household not found." }, 404);
+
+  const { wifiUsername: username, wifiPassword: password, passwordHash } =
+    await createWifiCredentials(db);
+  const id = crypto.randomUUID();
+  const now = new Date();
+  const createdAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000).toISOString();
+  await db.batch([
+    db.prepare(
+      `INSERT INTO guest_wifi_credentials
+         (id, household_id, created_by_admin_id, guest_name, username, password_hash,
+          status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+    ).bind(id, householdId, admin.id, guestName, username, passwordHash, expiresAt, createdAt),
+    db.prepare(
+      `INSERT INTO account_audit_logs
+         (id, actor_type, actor_id, action, details, created_at)
+       VALUES (?, 'admin', ?, 'guest_wifi_credential_issued', ?, ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      admin.id,
+      JSON.stringify({ householdId, guestCredentialId: id, guestName, durationDays }),
+      createdAt,
+    ),
+  ]);
+
+  return jsonResponse({
+    created: true,
+    credential: { id, guestName, username, password, expiresAt },
+    routerConnected: false,
+    message: "Guest Wi-Fi credentials created. Save the password now; it will not be shown again. Live Wi-Fi access still requires router integration.",
+  }, 201);
+}
+
+async function listAdminGuestWifiCredentials(request, env, db, householdId) {
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+
+  const household = await db.prepare(
+    "SELECT id FROM households WHERE id = ? AND status = 'active'",
+  ).bind(householdId).first();
+  if (!household) return jsonResponse({ error: "Active household not found." }, 404);
+
+  const now = new Date().toISOString();
+  await db.prepare(
+    `UPDATE guest_wifi_credentials SET status = 'expired'
+     WHERE household_id = ? AND status = 'active' AND expires_at <= ?`,
+  ).bind(householdId, now).run();
+  const { results } = await db.prepare(
+    `SELECT id, guest_name, username, status, expires_at, created_at
+     FROM guest_wifi_credentials
+     WHERE household_id = ?
+     ORDER BY created_at DESC, id DESC
+     LIMIT 100`,
+  ).bind(householdId).all();
+
+  return jsonResponse({
+    credentials: results.map((credential) => ({
+      id: credential.id,
+      guestName: credential.guest_name,
+      username: credential.username,
+      status: credential.status,
+      expiresAt: credential.expires_at,
+      createdAt: credential.created_at,
+    })),
+  });
+}
+
+async function revokeAdminGuestWifiCredentials(request, env, db, credentialId) {
+  if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+
+  const now = new Date().toISOString();
+  const credential = await db.prepare(
+    `SELECT id, household_id, status, expires_at
+     FROM guest_wifi_credentials WHERE id = ?`,
+  ).bind(credentialId).first();
+  if (!credential) return jsonResponse({ error: "Guest Wi-Fi credential not found." }, 404);
+  if (credential.status !== "active" || credential.expires_at <= now) {
+    return jsonResponse({ error: "This guest Wi-Fi credential is no longer active." }, 409);
+  }
+
+  await db.batch([
+    db.prepare(
+      `UPDATE guest_wifi_credentials
+       SET status = 'revoked', revoked_at = ?
+       WHERE id = ? AND status = 'active' AND expires_at > ?`,
+    ).bind(now, credentialId, now),
+    db.prepare(
+      `INSERT INTO account_audit_logs
+         (id, actor_type, actor_id, action, details, created_at)
+       SELECT ?, 'admin', ?, 'guest_wifi_credential_revoked', ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM guest_wifi_credentials
+         WHERE id = ? AND status = 'revoked' AND revoked_at = ?
+       )`,
+    ).bind(
+      crypto.randomUUID(),
+      admin.id,
+      JSON.stringify({ householdId: credential.household_id, guestCredentialId: credentialId }),
+      now,
+      credentialId,
+      now,
+    ),
+  ]);
+
+  const updated = await db.prepare(
+    "SELECT status FROM guest_wifi_credentials WHERE id = ?",
+  ).bind(credentialId).first();
+  if (updated?.status !== "revoked") {
+    return jsonResponse({ error: "This guest Wi-Fi credential is no longer active." }, 409);
+  }
+  return jsonResponse({
+    revoked: true,
+    routerConnected: false,
+    message: "Guest Wi-Fi credentials revoked. Any existing router session cannot be disconnected until router integration is connected.",
   });
 }
 
@@ -1131,15 +1409,25 @@ async function createAdminHousehold(request, env, db) {
 
   const body = await readJson(request);
   const name = typeof body?.name === "string" ? body.name.trim().replace(/\s+/g, " ") : "";
-  const ownerEmail = typeof body?.ownerEmail === "string" ? body.ownerEmail.trim().toLowerCase() : "";
-  if (name.length < 2 || name.length > 80 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) {
-    return jsonResponse({ error: "Enter a household name and a valid owner email address." }, 400);
+  const ownerLoginValue = typeof body?.ownerLogin === "string" ? body.ownerLogin : body?.ownerEmail;
+  const ownerLogin = typeof ownerLoginValue === "string" ? ownerLoginValue.trim().toLowerCase() : "";
+  if (
+    name.length < 2 ||
+    name.length > 80 ||
+    !(validCustomerEmail(ownerLogin) || validCustomerUsername(ownerLogin))
+  ) {
+    return jsonResponse({ error: "Enter a household name and the owner's username or email." }, 400);
   }
 
   const owner = await db.prepare(
-    "SELECT id, email FROM customers WHERE email = ? COLLATE NOCASE AND status = 'active'",
-  ).bind(ownerEmail).first();
-  if (!owner) return jsonResponse({ error: "An active customer account with that email was not found." }, 404);
+    `SELECT id, username, email
+     FROM customers
+     WHERE (username = ? COLLATE NOCASE
+        OR email = ? COLLATE NOCASE
+        OR legacy_login_identifier = ? COLLATE NOCASE)
+       AND status = 'active'`,
+  ).bind(ownerLogin, ownerLogin, ownerLogin).first();
+  if (!owner) return jsonResponse({ error: "An active customer account with that username or email was not found." }, 404);
 
   const householdId = crypto.randomUUID();
   const membershipId = crypto.randomUUID();
@@ -1171,7 +1459,7 @@ async function createAdminHousehold(request, env, db) {
       crypto.randomUUID(),
       owner.id,
       admin.id,
-      JSON.stringify({ householdId, name, ownerEmail: owner.email }),
+      JSON.stringify({ householdId, name, ownerUsername: owner.username }),
       now,
     ),
   ]);
@@ -1181,7 +1469,7 @@ async function createAdminHousehold(request, env, db) {
   }
   return jsonResponse({
     created: true,
-    household: { id: householdId, name, ownerEmail: owner.email },
+    household: { id: householdId, name, ownerUsername: owner.username, ownerEmail: owner.email },
     ownerAccess: "approved",
     message: "Household created. The owner has been approved for unlimited household access.",
   }, 201);
@@ -1193,15 +1481,21 @@ async function addAdminHouseholdMember(request, env, db, householdId) {
   if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
 
   const body = await readJson(request);
-  const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return jsonResponse({ error: "Enter a valid email address for the family member." }, 400);
+  const identifierValue = typeof body?.identifier === "string" ? body.identifier : body?.email;
+  const identifier = typeof identifierValue === "string" ? identifierValue.trim().toLowerCase() : "";
+  if (!(validCustomerEmail(identifier) || validCustomerUsername(identifier))) {
+    return jsonResponse({ error: "Enter the family member's username or email address." }, 400);
   }
 
   const customer = await db.prepare(
-    "SELECT id, email FROM customers WHERE email = ? COLLATE NOCASE AND status = 'active'",
-  ).bind(email).first();
-  if (!customer) return jsonResponse({ error: "Create the family member's personal account first." }, 404);
+    `SELECT id, username, email
+     FROM customers
+     WHERE (username = ? COLLATE NOCASE
+        OR email = ? COLLATE NOCASE
+        OR legacy_login_identifier = ? COLLATE NOCASE)
+       AND status = 'active'`,
+  ).bind(identifier, identifier, identifier).first();
+  if (!customer) return jsonResponse({ error: "Create the family member's account first." }, 404);
 
   const membershipId = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -1235,15 +1529,117 @@ async function addAdminHouseholdMember(request, env, db, householdId) {
     crypto.randomUUID(),
     customer.id,
     admin.id,
-    JSON.stringify({ householdId, membershipId, email }),
+    JSON.stringify({ householdId, membershipId, username: customer.username }),
     now,
   ).run();
 
   return jsonResponse({
     created: true,
-    membership: { id: membershipId, email: customer.email, status: "pending" },
+    membership: {
+      id: membershipId,
+      username: customer.username,
+      email: customer.email,
+      status: "pending",
+    },
     message: "Family membership is pending administrator approval.",
   }, 201);
+}
+
+async function resetAdminCustomerPassword(request, env, db, customerId) {
+  if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+
+  const customer = await db.prepare(
+    "SELECT id, username FROM customers WHERE id = ? AND status = 'active'",
+  ).bind(customerId).first();
+  if (!customer) return jsonResponse({ error: "Active customer account not found." }, 404);
+
+  const temporaryPassword = createTemporaryCustomerPassword();
+  const passwordHash = await createCustomerPasswordHash(temporaryPassword);
+  const now = new Date().toISOString();
+  const results = await db.batch([
+    db.prepare(
+      `UPDATE customers
+       SET password_hash = ?, must_change_password = 1, updated_at = ?
+       WHERE id = ? AND status = 'active'`,
+    ).bind(passwordHash, now, customerId),
+    db.prepare(
+      `UPDATE customer_email_tokens
+       SET used_at = ?
+       WHERE customer_id = ? AND purpose = 'password_reset' AND used_at IS NULL`,
+    ).bind(now, customerId),
+    db.prepare(
+      "UPDATE customer_sessions SET revoked_at = ? WHERE customer_id = ? AND revoked_at IS NULL",
+    ).bind(now, customerId),
+    db.prepare(
+      `INSERT INTO account_audit_logs
+         (id, customer_id, actor_type, actor_id, action, details, created_at)
+       VALUES (?, ?, 'admin', ?, 'family_account_password_reset', ?, ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      customerId,
+      admin.id,
+      JSON.stringify({ username: customer.username }),
+      now,
+    ),
+  ]);
+  if (Number(results[0]?.meta?.changes ?? results[0]?.changes ?? 0) !== 1) {
+    return jsonResponse({ error: "Active customer account not found." }, 404);
+  }
+
+  return jsonResponse({
+    reset: true,
+    credentials: { username: customer.username, temporaryPassword },
+    message: "The temporary password is shown only once; the member must change it at next sign-in.",
+  });
+}
+
+async function resetAdminCustomerWifiCredentials(request, env, db, customerId) {
+  if (!hasSameOrigin(request)) return jsonResponse({ error: "Request origin rejected" }, 403);
+  const admin = await authenticatedAdmin(request, env, db);
+  if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
+
+  const customer = await db.prepare(
+    "SELECT id, username FROM customers WHERE id = ? AND status = 'active'",
+  ).bind(customerId).first();
+  if (!customer) return jsonResponse({ error: "Active customer account not found." }, 404);
+
+  const wifiCredentials = await createWifiCredentials(db);
+  const now = new Date().toISOString();
+  const results = await db.batch([
+    db.prepare(
+      `INSERT INTO customer_wifi_credentials (customer_id, username, password_hash, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(customer_id) DO UPDATE
+       SET username = excluded.username,
+           password_hash = excluded.password_hash,
+           updated_at = excluded.updated_at`,
+    ).bind(customerId, wifiCredentials.wifiUsername, wifiCredentials.passwordHash, now),
+    db.prepare(
+      `INSERT INTO account_audit_logs
+         (id, customer_id, actor_type, actor_id, action, details, created_at)
+       VALUES (?, ?, 'admin', ?, 'customer_wifi_credentials_reset', ?, ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      customerId,
+      admin.id,
+      JSON.stringify({ username: customer.username }),
+      now,
+    ),
+  ]);
+  if (Number(results[0]?.meta?.changes ?? results[0]?.changes ?? 0) !== 1) {
+    return jsonResponse({ error: "Active customer account not found." }, 404);
+  }
+
+  return jsonResponse({
+    reset: true,
+    credentials: {
+      wifiUsername: wifiCredentials.wifiUsername,
+      wifiPassword: wifiCredentials.wifiPassword,
+    },
+    message: "The new Wi-Fi password is shown only once. Router integration is still required for live Wi-Fi access.",
+  });
 }
 
 async function listAdminHouseholdMemberships(request, env, db) {
@@ -1254,11 +1650,16 @@ async function listAdminHouseholdMemberships(request, env, db) {
     `SELECT household_memberships.id, household_memberships.status,
             household_memberships.created_at, household_memberships.approved_at,
             households.id AS household_id, households.name AS household_name,
-            customers.id AS customer_id, customers.full_name, customers.email,
+            households.owner_customer_id = household_memberships.customer_id AS is_owner,
+            customers.id AS customer_id, customers.full_name, customers.username, customers.email,
+            customers.status AS customer_status,
+            customer_wifi_credentials.username AS wifi_username,
             approver.username AS approved_by
      FROM household_memberships
      JOIN households ON households.id = household_memberships.household_id
      JOIN customers ON customers.id = household_memberships.customer_id
+     LEFT JOIN customer_wifi_credentials
+       ON customer_wifi_credentials.customer_id = customers.id
      LEFT JOIN admins AS approver ON approver.id = household_memberships.approved_by_admin_id
      ORDER BY CASE household_memberships.status WHEN 'pending' THEN 0 WHEN 'invited' THEN 1 ELSE 2 END,
               household_memberships.created_at DESC
@@ -1269,11 +1670,19 @@ async function listAdminHouseholdMemberships(request, env, db) {
     memberships: results.map((membership) => ({
       id: membership.id,
       status: membership.status,
+      isOwner: Boolean(membership.is_owner),
       createdAt: membership.created_at,
       approvedAt: membership.approved_at,
       approvedBy: membership.approved_by,
       household: { id: membership.household_id, name: membership.household_name },
-      customer: { id: membership.customer_id, name: membership.full_name, email: membership.email },
+      customer: {
+        id: membership.customer_id,
+        name: membership.full_name,
+        username: membership.username,
+        email: membership.email,
+        status: membership.customer_status,
+        wifiUsername: membership.wifi_username,
+      },
     })),
   });
 }
@@ -1283,9 +1692,27 @@ async function approveAdminHouseholdMembership(request, env, db, membershipId) {
   const admin = await authenticatedAdmin(request, env, db);
   if (!admin) return jsonResponse({ error: "Sign-in required" }, 401);
 
+  const targetMembership = await db.prepare(
+    `SELECT household_memberships.customer_id, household_memberships.status,
+            customers.username
+     FROM household_memberships
+     JOIN customers ON customers.id = household_memberships.customer_id
+     WHERE household_memberships.id = ?
+       AND household_memberships.status IN ('pending', 'invited')`,
+  ).bind(membershipId).first();
+  let wifiCredentials = null;
+  if (targetMembership) {
+    const existingWifiCredentials = await db.prepare(
+      "SELECT 1 AS present FROM customer_wifi_credentials WHERE customer_id = ?",
+    ).bind(targetMembership.customer_id).first();
+    if (!existingWifiCredentials) {
+      wifiCredentials = await createWifiCredentials(db);
+    }
+  }
+
   const now = new Date().toISOString();
   const entitlementId = crypto.randomUUID();
-  const results = await db.batch([
+  const statements = [
     db.prepare(
       `UPDATE household_memberships
        SET status = 'active', approved_by_admin_id = ?, approved_at = ?, updated_at = ?
@@ -1303,7 +1730,25 @@ async function approveAdminHouseholdMembership(request, env, db, membershipId) {
          AND households.status = 'active'
        ON CONFLICT(entitlement_type, source_id, customer_id) DO NOTHING`,
     ).bind(entitlementId, now, now, membershipId),
-  ]);
+  ];
+  if (wifiCredentials && targetMembership) {
+    statements.push(db.prepare(
+      `INSERT INTO customer_wifi_credentials (customer_id, username, password_hash, updated_at)
+       SELECT ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM household_memberships
+         WHERE id = ? AND status = 'active'
+       )
+       ON CONFLICT DO NOTHING`,
+    ).bind(
+      targetMembership.customer_id,
+      wifiCredentials.wifiUsername,
+      wifiCredentials.passwordHash,
+      now,
+      membershipId,
+    ));
+  }
+  const results = await db.batch(statements);
 
   if (Number(results[0]?.meta?.changes ?? results[0]?.changes ?? 0) !== 1) {
     const membership = await db.prepare(
@@ -1329,7 +1774,24 @@ async function approveAdminHouseholdMembership(request, env, db, membershipId) {
     now,
   ).run();
 
-  return jsonResponse({ approved: true, membershipId, access: "unlimited_household" });
+  const credentialsCreated = Boolean(
+    wifiCredentials &&
+    Number(results[2]?.meta?.changes ?? results[2]?.changes ?? 0) === 1,
+  );
+  return jsonResponse({
+    approved: true,
+    membershipId,
+    access: "unlimited_household",
+    ...(credentialsCreated ? {
+      credentials: {
+        wifiUsername: wifiCredentials.wifiUsername,
+        wifiPassword: wifiCredentials.wifiPassword,
+      },
+    } : {}),
+    message: credentialsCreated
+      ? "Membership approved and a separate Wi-Fi login created. Its password is shown only once; live access still requires router integration."
+      : "Membership approved. Any existing Wi-Fi login was left unchanged.",
+  });
 }
 
 async function revokeAdminHouseholdMembership(request, env, db, membershipId) {
@@ -1341,15 +1803,28 @@ async function revokeAdminHouseholdMembership(request, env, db, membershipId) {
   const result = await db.prepare(
     `UPDATE household_memberships
      SET status = 'removed', updated_at = ?
-     WHERE id = ? AND status IN ('active', 'pending', 'invited', 'suspended')`,
+     WHERE id = ? AND status IN ('active', 'pending', 'invited', 'suspended')
+       AND NOT EXISTS (
+         SELECT 1 FROM households
+         WHERE households.id = household_memberships.household_id
+           AND households.owner_customer_id = household_memberships.customer_id
+       )`,
   ).bind(now, membershipId).run();
   if (Number(result?.meta?.changes ?? result?.changes ?? 0) !== 1) {
     const membership = await db.prepare(
-      "SELECT id FROM household_memberships WHERE id = ?",
+      `SELECT household_memberships.status,
+              households.owner_customer_id = household_memberships.customer_id AS is_owner
+       FROM household_memberships
+       JOIN households ON households.id = household_memberships.household_id
+       WHERE household_memberships.id = ?`,
     ).bind(membershipId).first();
-    return membership
+    if (!membership) return jsonResponse({ error: "Membership not found." }, 404);
+    if (membership.is_owner) {
+      return jsonResponse({ error: "The household owner cannot be removed." }, 409);
+    }
+    return membership.status === "removed"
       ? jsonResponse({ error: "Membership is already removed." }, 409)
-      : jsonResponse({ error: "Membership not found." }, 404);
+      : jsonResponse({ error: "Membership cannot be removed in its current state." }, 409);
   }
 
   const membership = await db.prepare(
@@ -1382,7 +1857,6 @@ export async function handleAdminRequest(request, env, db, pathname) {
   }
 
   const routes = new Map([
-    ["/api/admin/setup", { method: "POST", handler: setupFirstAdmin }],
     ["/api/admin/login", { method: "POST", handler: login }],
     ["/api/admin/password", { method: "POST", handler: changeAdminPassword }],
     ["/api/admin/logout", { method: "POST", handler: null }],
@@ -1402,9 +1876,55 @@ export async function handleAdminRequest(request, env, db, pathname) {
   const planIdMatch = /^\/api\/admin\/plans\/([a-z0-9]+(?:-[a-z0-9]+)*)$/.exec(pathname);
   const voucherIdMatch = /^\/api\/admin\/vouchers\/([0-9a-f-]{36})\/cancel$/.exec(pathname);
   const householdMembersMatch = /^\/api\/admin\/households\/([0-9a-f-]{36})\/members$/.exec(pathname);
+  const householdWifiCredentialsMatch = /^\/api\/admin\/households\/([0-9a-f-]{36})\/wifi-members$/.exec(pathname);
+  const householdWifiRevokeMatch = /^\/api\/admin\/household-wifi-credentials\/([0-9a-f-]{36})\/revoke$/.exec(pathname);
+  const householdGuestCredentialsMatch = /^\/api\/admin\/households\/([0-9a-f-]{36})\/guest-wifi-credentials$/.exec(pathname);
+  const guestCredentialRevokeMatch = /^\/api\/admin\/guest-wifi-credentials\/([0-9a-f-]{36})\/revoke$/.exec(pathname);
+  const customerPasswordResetMatch = /^\/api\/admin\/customers\/([0-9a-f-]{36})\/reset-password$/.exec(pathname);
+  const customerWifiCredentialsMatch = /^\/api\/admin\/customers\/([0-9a-f-]{36})\/wifi-credentials$/.exec(pathname);
   const householdMembershipActionMatch = /^\/api\/admin\/household-memberships\/([0-9a-f-]{36})\/(approve|revoke)$/.exec(pathname);
   const route =
-    pathname === "/api/admin/households" && request.method === "POST"
+    customerWifiCredentialsMatch
+      ? {
+          method: "POST",
+          handler: (request, requestEnv, requestDb) =>
+            resetAdminCustomerWifiCredentials(request, requestEnv, requestDb, customerWifiCredentialsMatch[1]),
+        }
+      : customerPasswordResetMatch
+      ? {
+          method: "POST",
+          handler: (request, requestEnv, requestDb) =>
+            resetAdminCustomerPassword(request, requestEnv, requestDb, customerPasswordResetMatch[1]),
+        }
+      : householdWifiCredentialsMatch
+        ? {
+            methods: ["GET", "POST"],
+            handler: (request, requestEnv, requestDb) =>
+              request.method === "GET"
+                ? listAdminHouseholdWifiCredentials(request, requestEnv, requestDb, householdWifiCredentialsMatch[1])
+                : createAdminHouseholdWifiCredential(request, requestEnv, requestDb, householdWifiCredentialsMatch[1]),
+          }
+      : householdWifiRevokeMatch
+        ? {
+            method: "POST",
+            handler: (request, requestEnv, requestDb) =>
+              revokeAdminHouseholdWifiCredential(request, requestEnv, requestDb, householdWifiRevokeMatch[1]),
+          }
+      : householdGuestCredentialsMatch
+        ? {
+            methods: ["GET", "POST"],
+            handler: (request, requestEnv, requestDb) =>
+              request.method === "GET"
+                ? listAdminGuestWifiCredentials(request, requestEnv, requestDb, householdGuestCredentialsMatch[1])
+                : createAdminGuestWifiCredentials(request, requestEnv, requestDb, householdGuestCredentialsMatch[1]),
+          }
+      : guestCredentialRevokeMatch
+        ? {
+            method: "POST",
+            handler: (request, requestEnv, requestDb) =>
+              revokeAdminGuestWifiCredentials(request, requestEnv, requestDb, guestCredentialRevokeMatch[1]),
+          }
+      : pathname === "/api/admin/households" && request.method === "POST"
       ? { method: "POST", handler: createAdminHousehold }
       : householdMembersMatch
         ? {
@@ -1438,8 +1958,9 @@ export async function handleAdminRequest(request, env, db, pathname) {
               }
             : routes.get(pathname);
   if (!route) return jsonResponse({ error: "Not found" }, 404);
-  if (request.method !== route.method) {
-    return jsonResponse({ error: "Method not allowed" }, 405, { allow: route.method });
+  const allowedMethods = route.methods ?? [route.method];
+  if (!allowedMethods.includes(request.method)) {
+    return jsonResponse({ error: "Method not allowed" }, 405, { allow: allowedMethods.join(", ") });
   }
   if (route.handler) return route.handler(request, env, db);
 

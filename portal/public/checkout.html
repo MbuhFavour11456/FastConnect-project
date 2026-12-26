@@ -4,11 +4,12 @@
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<meta name="theme-color" content="#07111d">
-	<title>FastConnect | Test order details</title>
+	<title>FastConnect | Complete your bundle</title>
 	<link rel="stylesheet" href="assets/style.css">
 </head>
 
 <body>
+	<a class="skip-link" href="#main-content">Skip to content</a>
 	<header class="tenant-header">
 		<a class="brand" href="index.html">
 			<span class="brand-mark">F</span>
@@ -17,10 +18,9 @@
 		<a class="quiet-link" href="index.html">Back to plans</a>
 	</header>
 
-	<main class="tenant-main narrow">
-		<p class="eyebrow">Development preview · Test order</p>
-		<h1>Review test order details.</h1>
-		<p class="lead">Fapshi sandbox only: use its documented test numbers to simulate a payment. No real money is involved, and this preview does not provide Wi-Fi access.</p>
+	<main id="main-content" class="tenant-main narrow">
+		<h1>Complete your bundle.</h1>
+		<p class="lead">Choose the Wi-Fi sign-in details you’ll use on this connection, then request payment.</p>
 
 		<section class="surface">
 			<h2>Selected plan</h2>
@@ -30,26 +30,37 @@
 			</div>
 			<div class="summary-row">
 				<span>Device</span>
-				<strong id="device-status">Checking router details…</strong>
+				<strong id="device-status">Checking connection…</strong>
 			</div>
+			<p id="seat-guidance" class="field-hint" role="status" aria-live="polite">Checking this device’s subscriptions…</p>
 			<form id="checkout-form" class="form-stack">
 				<label class="field">
-					Fapshi sandbox test number
-				<input id="phone-number" name="phoneNumber" type="tel" inputmode="tel" placeholder="6XX XXX XXX" autocomplete="tel" required>
-					<span class="field-hint">Only documented sandbox test numbers are accepted. For example, 670000000 simulates MTN success; 670000001 simulates failure. These never charge real money.</span>
+					Wi-Fi username
+					<input id="wifi-username" name="wifiUsername" type="text" autocomplete="username" spellcheck="false" minlength="3" maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{2,31}" required>
+					<span class="field-hint">Choose a new sign-in for this purchase. Every paid subscription has its own Wi-Fi username and password.</span>
+				</label>
+				<label class="field">
+					Wi-Fi password
+					<input id="wifi-password" name="wifiPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+					<span class="field-hint">Separate from your FastConnect account password. This subscription is for one device and one active Wi-Fi sign-in.</span>
+				</label>
+				<label class="field">
+					Mobile Money test number
+					<input id="phone-number" name="phoneNumber" type="tel" inputmode="tel" placeholder="6XX XXX XXX" autocomplete="tel" required>
+					<span class="field-hint">Test payments only. No real money will be charged.</span>
 				</label>
 				<div class="field">
 					Choose your payment network
 					<div class="choice-row">
 						<button class="choice selected" type="button" data-network="mtn" aria-pressed="true">
-							<img class="payment-logo" src="assets/mtn-logo.svg" alt="" aria-hidden="true">
+							<img class="payment-logo" src="assets/mtn-logo.svg" alt="" aria-hidden="true" width="40" height="40">
 							<span class="choice-copy">
 								<span>MTN MoMo</span>
 								<small>Mobile Money</small>
 							</span>
 						</button>
 						<button class="choice" type="button" data-network="orange" aria-pressed="false">
-							<img class="payment-logo orange-money" src="assets/orange-money-logo.svg" alt="" aria-hidden="true">
+							<img class="payment-logo orange-money" src="assets/orange-money-logo.svg" alt="" aria-hidden="true" width="40" height="40">
 							<span class="choice-copy">
 								<span>Orange Money</span>
 								<small>Mobile Money</small>
@@ -57,17 +68,12 @@
 						</button>
 					</div>
 				</div>
-				<button id="checkout-submit" class="button full" type="submit">Create sandbox payment request</button>
+				<button id="checkout-submit" class="button full" type="submit">Make payment</button>
 				<p id="checkout-message" class="form-message" role="status" aria-live="polite"></p>
 			</form>
 		</section>
 
-		<a id="order-status-link" class="button full" href="status.html" hidden>Check this test order</a>
-		<div class="inline-note">
-			<span>
-				This development site is permanently restricted to Fapshi's sandbox endpoint. <strong>It cannot initiate a live payment or provide Wi-Fi while the router is disconnected.</strong>
-			</span>
-		</div>
+		<a id="order-status-link" class="button full" href="status.html" hidden>Check order status</a>
 	</main>
 	<script src="assets/app.js" defer></script>
 </body>

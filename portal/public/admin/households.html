@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#07111d">
-  <title>FastConnect | Household access</title>
+  <title>FastConnect | Family access</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body class="admin-app">
   <header class="admin-topbar owner-topbar">
     <div class="admin-topbar-left">
       <a class="brand" href="../index.html"><span class="brand-mark">F</span><span class="brand-name">FastConnect</span></a>
-      <span class="owner-badge">Household access</span>
+      <span class="owner-badge">Family access</span>
     </div>
     <div class="admin-user">
       <strong id="admin-name">Administrator</strong>
@@ -28,7 +28,7 @@
         <a href="/admin/sections.html?section=subscriptions">Subscriptions</a>
         <a href="/admin/sections.html?section=payments">Payments</a>
         <a href="/admin/sections.html?section=vouchers">Vouchers</a>
-        <a href="/admin/households.html" class="active" aria-current="page">Household access</a>
+        <a href="/admin/households.html" class="active" aria-current="page">Family access</a>
         <a href="/admin/sections.html?section=audit">Audit log</a>
         <a href="/admin/plans.html">Plans</a>
         <a href="/admin/account.html">Account security</a>
@@ -36,68 +36,125 @@
     </aside>
 
     <main class="admin-content owner-content">
-      <p id="admin-message" class="form-message" role="status" aria-live="polite"></p>
       <div class="admin-heading owner-heading">
         <div>
-          <p class="eyebrow">Free family access</p>
-          <h1>Household access</h1>
-          <p>Create a household and approve each member's own account. Approved household access has no expiry date.</p>
+          <h1>Family access</h1>
+          <p>Manage your family space and the member accounts that use it.</p>
         </div>
         <button id="household-refresh" class="button" type="button">Refresh</button>
       </div>
+      <p id="admin-message" class="form-message" role="status" aria-live="polite" hidden></p>
 
-      <section class="owner-panels household-admin-panels">
-        <article class="surface owner-panel">
-          <div class="panel-heading"><div><h2>Create household</h2><p class="field-hint">The owner must already have a FastConnect customer account.</p></div></div>
-          <form id="household-form" class="form-stack">
-            <label class="field">Household or family name
-              <input name="name" type="text" minlength="2" maxlength="80" required placeholder="e.g. Nkweti household">
+      <section id="family-setup" class="surface owner-panel" hidden>
+        <div class="panel-heading">
+          <div>
+            <h2>Set up your family space</h2>
+            <p class="field-hint">This is a one-time step. The owner needs an existing FastConnect account.</p>
+          </div>
+        </div>
+        <form id="household-form" class="form-stack">
+          <label class="field">Family name
+            <input name="name" type="text" minlength="2" maxlength="80" required placeholder="e.g. Nkweti family">
+          </label>
+          <label class="field">Owner's username or email
+            <input name="ownerLogin" type="text" minlength="3" maxlength="254" required placeholder="Owner username or email">
+          </label>
+          <button class="button" type="submit">Create family space</button>
+        </form>
+      </section>
+
+      <div id="family-workspace" hidden>
+        <section class="family-overview">
+          <div>
+            <h2 id="family-name"></h2>
+            <p id="family-owner" class="field-hint"></p>
+          </div>
+          <p id="family-counts" class="family-counts"></p>
+        </section>
+
+        <label id="household-picker-wrap" class="field household-picker" hidden>
+          Family space
+          <select id="household-select"></select>
+        </label>
+
+        <section class="surface owner-panel family-add-panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Add a family member</h2>
+              <p class="field-hint">Create a separate, non-expiring Wi-Fi login. Family members do not need website accounts.</p>
+            </div>
+          </div>
+          <form id="provision-form" class="form-stack">
+            <label class="field">Family member's name
+              <input name="memberName" type="text" minlength="2" maxlength="100" autocomplete="off" required>
             </label>
-            <label class="field">Owner's account email
-              <input name="ownerEmail" type="email" maxlength="254" required placeholder="owner@example.com">
-            </label>
-            <button class="button full" type="submit">Create and approve owner</button>
-            <p id="household-form-message" class="form-message" role="status" aria-live="polite"></p>
+            <button class="button" type="submit">Create Wi-Fi login</button>
           </form>
-        </article>
+          <section id="provisioned-credentials" class="inline-note" hidden aria-live="polite">
+            <span><strong>Save these Wi-Fi credentials now. The password will not be shown again.</strong></span>
+            <div id="provisioned-wifi-credentials">
+              <p>Wi-Fi username: <strong id="provisioned-wifi-username"></strong></p>
+              <p>Wi-Fi password: <strong id="provisioned-wifi-password"></strong></p>
+              <p>Each family Wi-Fi credential is five characters.</p>
+              <p>No FastConnect website account was created.</p>
+            </div>
+            <p>Wi-Fi sign-in will work after router integration is complete.</p>
+          </section>
+        </section>
 
-        <article class="surface owner-panel">
-          <div class="panel-heading"><div><h2>Add a family member</h2><p class="field-hint">Members must register their own account first. New requests stay pending until an administrator approves them.</p></div></div>
-          <form id="member-form" class="form-stack">
-            <label class="field">Household
-              <select name="householdId" id="household-select" required>
-                <option value="">Load households first</option>
+        <section class="surface owner-panel household-table-panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Family Wi-Fi logins</h2>
+              <p class="field-hint">Each family member has a separate, non-expiring login that can be revoked here.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Member</th><th>Wi-Fi username</th><th>Status</th><th>Created</th><th>Action</th></tr></thead>
+              <tbody id="wifi-member-list"><tr><td colspan="5" class="muted">Loading family Wi-Fi logins…</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="surface owner-panel family-add-panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Guest Wi-Fi access</h2>
+              <p class="field-hint">Guests do not need a FastConnect account. Create a separate Wi-Fi login that expires in 1–5 days.</p>
+            </div>
+          </div>
+          <form id="guest-form" class="form-stack">
+            <label class="field">Guest name
+              <input name="guestName" type="text" minlength="2" maxlength="100" autocomplete="off" required>
+            </label>
+            <label class="field">Access duration
+              <select name="durationDays" required>
+                <option value="1">1 day</option>
+                <option value="2">2 days</option>
+                <option value="3">3 days</option>
+                <option value="4">4 days</option>
+                <option value="5">5 days</option>
               </select>
             </label>
-            <label class="field">Family member's account email
-              <input name="email" type="email" maxlength="254" required placeholder="member@example.com">
-            </label>
-            <button class="button full" type="submit">Add pending member</button>
-            <p id="member-form-message" class="form-message" role="status" aria-live="polite"></p>
+            <button class="button" type="submit">Create guest Wi-Fi login</button>
           </form>
-        </article>
-      </section>
-
-      <section class="surface owner-panel household-table-panel">
-        <div class="panel-heading"><div><h2>Households</h2><p class="field-hint">Each family member uses their own account and may have one active network session.</p></div></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Name</th><th>Owner</th><th>Members</th><th>Pending</th><th>Status</th><th>ID</th></tr></thead>
-            <tbody id="household-list"><tr><td colspan="6" class="muted">Loading households…</td></tr></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="surface owner-panel household-table-panel">
-        <div class="panel-heading"><div><h2>Family membership approvals</h2><p class="field-hint">Approve only people you recognize. Revoking membership removes their household entitlement; router enforcement still requires the MikroTik integration.</p></div></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Member</th><th>Email</th><th>Household</th><th>Status</th><th>Requested</th><th>Action</th></tr></thead>
-            <tbody id="membership-list"><tr><td colspan="6" class="muted">Loading memberships…</td></tr></tbody>
-          </table>
-        </div>
-      </section>
-      <div class="inline-note"><span><strong>Important:</strong> this page controls database entitlements. It does not yet switch live MikroTik access on or off. Do not promise real free internet until router integration and end-to-end tests are complete.</span></div>
+          <section id="guest-issued-credentials" class="inline-note" hidden aria-live="polite">
+            <strong>Save these credentials now. The password will not be shown again.</strong>
+            <p>Guest: <strong id="guest-issued-name"></strong></p>
+            <p>Wi-Fi username: <strong id="guest-issued-username"></strong></p>
+            <p>Wi-Fi password: <strong id="guest-issued-password"></strong></p>
+            <p>Expires: <strong id="guest-issued-expiry"></strong></p>
+            <p>Live Wi-Fi access still requires router integration.</p>
+          </section>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Guest</th><th>Wi-Fi username</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead>
+              <tbody id="guest-credential-list"><tr><td colspan="5" class="muted">Loading guest logins…</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+        <p class="field-hint family-router-note">Free family access is recorded here. Live Wi-Fi access still requires router integration.</p>
+      </div>
     </main>
   </div>
   <script src="../assets/households.js" defer></script>

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07111d">
+  <title>FastConnect | Create account</title>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="tenant-header">
+    <a class="brand" href="index.html">
+      <span class="brand-mark">F</span>
+      <span class="brand-name">FastConnect</span>
+    </a>
+    <a class="quiet-link" href="index.html">Internet plans</a>
+  </header>
+
+  <main id="main-content" class="tenant-main narrow account-main">
+    <h1>Create your FastConnect account.</h1>
+    <p class="lead">Create your account for purchases and account access. You’ll choose separate Wi-Fi login details during checkout.</p>
+
+    <section class="surface account-card">
+      <form id="register-form" class="form-stack">
+        <label class="field">Full name
+          <input name="fullName" type="text" autocomplete="name" minlength="2" maxlength="100" required>
+        </label>
+        <label class="field">Username
+          <input name="username" type="text" autocomplete="username" spellcheck="false" minlength="3" maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{2,31}" required>
+          <span class="field-hint">Use 3–32 letters, numbers, dots, underscores, or hyphens.</span>
+        </label>
+        <label class="field">Email address <span class="muted">(optional)</span>
+          <input name="email" type="email" autocomplete="email" spellcheck="false" maxlength="254">
+        </label>
+        <label class="field">Cameroon mobile number <span class="muted">(optional)</span>
+          <input name="phoneNumber" type="tel" inputmode="tel" autocomplete="tel" placeholder="+237 6XX XXX XXX" maxlength="24">
+        </label>
+        <label class="field">Create password
+          <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+          <span class="field-hint">Use at least 12 characters. Never reuse your mobile-money PIN.</span>
+        </label>
+        <button class="button full" type="submit">Create account</button>
+        <p id="register-message" class="form-message" role="status" aria-live="polite"></p>
+      </form>
+      <p class="account-switch">Already have an account? <a id="sign-in-link" href="account.html">Sign in</a></p>
+    </section>
+
+  </main>
+  <script src="assets/account.js" defer></script>
+</body>
+</html>

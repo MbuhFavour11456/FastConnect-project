@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="theme-color" content="#07111d">
+	<title>FastConnect | Wi-Fi sign in</title>
+	<link rel="stylesheet" href="assets/style.css">
+</head>
+
+<body>
+	<a class="skip-link" href="#main-content">Skip to content</a>
+	<header class="tenant-header">
+		<a class="brand" href="index.html">
+			<span class="brand-mark">F</span>
+			<span class="brand-name">FastConnect</span>
+		</a>
+		<a class="quiet-link" href="account.html">Account sign in</a>
+	</header>
+
+	<main id="main-content" class="tenant-main narrow wifi-login-main">
+		<h1>Sign in to Wi-Fi.</h1>
+		<p class="lead">Use the Wi-Fi username and password you chose during checkout. They’re separate from your FastConnect account.</p>
+
+		<section class="surface account-card">
+			<form id="wifi-login-form" class="form-stack">
+				<label class="field">Wi-Fi username
+					<input name="username" type="text" autocomplete="username" spellcheck="false" maxlength="32" required>
+				</label>
+				<label class="field">Wi-Fi password
+					<input name="password" type="password" autocomplete="current-password" maxlength="256" required>
+				</label>
+				<button class="button full" type="submit">Sign in</button>
+				<p id="wifi-login-message" class="form-message" role="status" aria-live="polite"></p>
+			</form>
+			<p class="account-switch">Need a bundle? <a id="buy-bundle-link" href="index.html">Buy bundle</a></p>
+		</section>
+
+		<p class="wifi-login-note">One device at a time.</p>
+	</main>
+	<script src="assets/app.js" defer></script>
+</body>
+</html>

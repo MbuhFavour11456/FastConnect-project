@@ -18,6 +18,9 @@ export async function handleAccountAccessRequest(request, db) {
   if (!customer) {
     return jsonResponse({ error: "Sign in to check your Wi-Fi access." }, 401);
   }
+  if (customer.mustChangePassword) {
+    return jsonResponse({ error: "Change your temporary password before checking Wi-Fi access." }, 403);
+  }
 
   const now = new Date().toISOString();
   const subscription = await db.prepare(
@@ -45,6 +48,21 @@ export async function handleAccountAccessRequest(request, db) {
   ).bind(customer.id, now, now).first();
 
   const hasActiveAccess = Boolean(subscription || entitlement);
+  const expiredSubscription = hasActiveAccess
+    ? null
+    : await db.prepare(
+        `SELECT plans.name AS plan_name, subscriptions.expires_at
+         FROM subscriptions
+         JOIN plans ON plans.id = subscriptions.plan_id
+         WHERE subscriptions.customer_id = ?
+           AND subscriptions.status IN ('active', 'expired')
+           AND subscriptions.expires_at IS NOT NULL
+           AND subscriptions.expires_at <= ?
+           AND subscriptions.started_at <= ?
+         ORDER BY subscriptions.expires_at DESC
+         LIMIT 1`,
+      ).bind(customer.id, now, now).first();
+
   return jsonResponse({
     authenticated: true,
     canReconnect: hasActiveAccess,
@@ -60,9 +78,18 @@ export async function handleAccountAccessRequest(request, db) {
             expiresAt: entitlement.expires_at,
           }
         : null,
+    expiredAccess: expiredSubscription
+      ? {
+          type: "subscription",
+          planName: expiredSubscription.plan_name,
+          expiresAt: expiredSubscription.expires_at,
+        }
+      : null,
     message: hasActiveAccess
       ? "Your account has active access. Reconnection does not require another purchase."
-      : "No active access was found. Choose a plan to continue.",
+      : expiredSubscription
+        ? `Your ${expiredSubscription.plan_name} bundle expired. Choose a new plan to reconnect.`
+        : "No active access was found. Choose a plan to continue.",
     routerConnected: false,
   });
 }

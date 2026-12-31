@@ -2,3 +2,6 @@ node_modules/
 .wrangler/
 .mf/
 .cache/
+
+# Local development secrets
+.dev.vars

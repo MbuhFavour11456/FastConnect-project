@@ -1,4 +1,5 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
+import { pbkdf2Sync, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -73,6 +74,12 @@ async function createTestDatabase() {
     "0006_vouchers.sql",
     "0007_subscription_expiry.sql",
     "0008_customer_accounts_households.sql",
+    "0009_customer_email_security.sql",
+    "0010_customer_usernames.sql",
+    "0011_customer_wifi_credentials.sql",
+    "0012_subscription_wifi_credentials.sql",
+    "0013_guest_wifi_credentials.sql",
+    "0014_household_wifi_credentials.sql",
   ]) {
     const migration = await readFile(
       new URL(`../migrations/${migrationName}`, import.meta.url),
@@ -81,6 +88,26 @@ async function createTestDatabase() {
     database.exec(migration);
   }
   return database;
+}
+
+async function seedTestAdmin(database, {
+  username = "owner",
+  fullName = "FastConnect Owner",
+  password = "a-long-test-password-2026",
+} = {}) {
+  const salt = randomBytes(16);
+  const passwordHash = `pbkdf2-sha256$100000$${salt.toString("base64url")}$${pbkdf2Sync(
+    password,
+    salt,
+    100000,
+    32,
+    "sha256",
+  ).toString("base64url")}`;
+  database.prepare(
+    `INSERT INTO admins (id, username, password_hash, full_name, role)
+     VALUES (?, ?, ?, ?, 'admin')`,
+  ).run(randomUUID(), username.toLowerCase(), passwordHash, fullName);
+  return { status: 201 };
 }
 
 async function createPendingOrder(database, reference) {
@@ -205,55 +232,28 @@ test("plans endpoint returns active fixed plans from the D1 schema", async () =>
   }
 });
 
-test("admin setup is one-time and creates a salted password hash", async () => {
+test("first-admin setup API is removed and operator-seeded password hashes sign in", async () => {
   const database = await createTestDatabase();
-  const request = new Request("https://app.test/api/admin/setup", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      origin: "https://app.test",
-    },
-    body: JSON.stringify({
-      setupToken: "test-admin-setup-token-that-is-long-enough-123",
-      username: "Owner",
-      fullName: "FastConnect Owner",
-      password: "a-long-test-password-2026",
-    }),
-  });
   const env = {
     DB: new LocalD1(database),
-    ADMIN_SETUP_TOKEN: "test-admin-setup-token-that-is-long-enough-123",
     ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
   };
 
   try {
-    const response = await worker.fetch(request, env);
+    const response = await worker.fetch(new Request("https://app.test/api/admin/setup", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://app.test" },
+      body: JSON.stringify({ username: "Owner", fullName: "FastConnect Owner", password: "a-long-test-password-2026" }),
+    }), env);
+    assert.equal(response.status, 404);
+    await seedTestAdmin(database, { username: "Owner" });
     const storedAdmin = database
       .prepare("SELECT username, full_name, password_hash FROM admins")
       .get();
-    const repeated = await worker.fetch(
-      new Request("https://app.test/api/admin/setup", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          origin: "https://app.test",
-        },
-        body: JSON.stringify({
-          setupToken: "test-admin-setup-token-that-is-long-enough-123",
-          username: "Owner",
-          fullName: "FastConnect Owner",
-          password: "a-long-test-password-2026",
-        }),
-      }),
-      env,
-    );
-
-    assert.equal(response.status, 201);
     assert.equal(storedAdmin.username, "owner");
     assert.equal(storedAdmin.full_name, "FastConnect Owner");
     assert.match(storedAdmin.password_hash, /^pbkdf2-sha256\$100000\$/);
     assert.notEqual(storedAdmin.password_hash, "a-long-test-password-2026");
-    assert.equal(repeated.status, 409);
     assert.equal(database.prepare("SELECT COUNT(*) AS count FROM admins").get().count, 1);
   } finally {
     database.close();
@@ -264,45 +264,17 @@ test("admin sign-in protects overview data and logout clears the session", async
   const database = await createTestDatabase();
   const env = {
     DB: new LocalD1(database),
-    ADMIN_SETUP_TOKEN: "test-admin-setup-token-that-is-long-enough-123",
     ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
   };
-  const setup = await worker.fetch(
-    new Request("https://app.test/api/admin/setup", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        origin: "https://app.test",
-      },
-      body: JSON.stringify({
-        setupToken: env.ADMIN_SETUP_TOKEN,
-        username: "owner",
-        fullName: "FastConnect Owner",
-        password: "a-long-test-password-2026",
-      }),
-    }),
-    env,
-  );
+  const setup = await seedTestAdmin(database);
 
   try {
     assert.equal(setup.status, 201);
     const rejectedSetup = await worker.fetch(
-      new Request("https://app.test/api/admin/setup", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          origin: "https://attacker.test",
-        },
-        body: JSON.stringify({
-          setupToken: env.ADMIN_SETUP_TOKEN,
-          username: "other",
-          fullName: "Other User",
-          password: "another-long-test-password",
-        }),
-      }),
+      new Request("https://app.test/api/admin/setup", { method: "POST" }),
       env,
     );
-    assert.equal(rejectedSetup.status, 403);
+    assert.equal(rejectedSetup.status, 404);
 
     const failedLogins = [];
     for (let attempt = 0; attempt < 6; attempt += 1) {
@@ -507,7 +479,6 @@ test("owner password changes require the current password and revoke existing se
   const database = await createTestDatabase();
   const env = {
     DB: new LocalD1(database),
-    ADMIN_SETUP_TOKEN: "test-admin-setup-token-that-is-long-enough-123",
     ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
   };
   const origin = "https://app.test";
@@ -515,19 +486,7 @@ test("owner password changes require the current password and revoke existing se
   const newPassword = "a-different-test-password-2026";
 
   try {
-    await worker.fetch(
-      new Request(`${origin}/api/admin/setup`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin },
-        body: JSON.stringify({
-          setupToken: env.ADMIN_SETUP_TOKEN,
-          username: "owner",
-          fullName: "FastConnect Owner",
-          password,
-        }),
-      }),
-      env,
-    );
+    await seedTestAdmin(database);
     const login = await worker.fetch(
       new Request(`${origin}/api/admin/login`, {
         method: "POST",
@@ -635,25 +594,12 @@ test("owner plan management validates changes and preserves existing orders", as
   const database = await createTestDatabase();
   const env = {
     DB: new LocalD1(database),
-    ADMIN_SETUP_TOKEN: "test-admin-setup-token-that-is-long-enough-123",
     ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
   };
   const origin = "https://app.test";
 
   try {
-    await worker.fetch(
-      new Request(`${origin}/api/admin/setup`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin },
-        body: JSON.stringify({
-          setupToken: env.ADMIN_SETUP_TOKEN,
-          username: "owner",
-          fullName: "FastConnect Owner",
-          password: "a-long-test-password-2026",
-        }),
-      }),
-      env,
-    );
+    await seedTestAdmin(database);
     const login = await worker.fetch(
       new Request(`${origin}/api/admin/login`, {
         method: "POST",
@@ -797,25 +743,12 @@ test("owner can create, list, and cancel cash vouchers without exposing stored c
   const database = await createTestDatabase();
   const env = {
     DB: new LocalD1(database),
-    ADMIN_SETUP_TOKEN: "test-admin-setup-token-that-is-long-enough-123",
     ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
   };
   const origin = "https://app.test";
 
   try {
-    await worker.fetch(
-      new Request(`${origin}/api/admin/setup`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin },
-        body: JSON.stringify({
-          setupToken: env.ADMIN_SETUP_TOKEN,
-          username: "owner",
-          fullName: "FastConnect Owner",
-          password: "a-long-test-password-2026",
-        }),
-      }),
-      env,
-    );
+    await seedTestAdmin(database);
     const login = await worker.fetch(
       new Request(`${origin}/api/admin/login`, {
         method: "POST",
@@ -934,7 +867,6 @@ test("admin invitations are disabled because the family shares one owner account
   const database = await createTestDatabase();
   const env = {
     DB: new LocalD1(database),
-    ADMIN_SETUP_TOKEN: "test-admin-setup-token-that-is-long-enough-123",
     ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
   };
   try {
@@ -1730,7 +1662,10 @@ test("Fapshi payment start uses only sandbox credentials and documented test num
     assert.equal(call.url, "https://sandbox.fapshi.com/direct-pay");
     assert.equal(call.options.headers.apiuser, "sandbox-user");
     assert.equal(call.options.headers.apikey, "sandbox-key");
-    assert.deepEqual(JSON.parse(call.options.body), {
+    const requestPayload = JSON.parse(call.options.body);
+    const { userId, ...paymentRequest } = requestPayload;
+    assert.match(userId, /^INIT-[0-9a-f-]{36}$/);
+    assert.deepEqual(paymentRequest, {
       amount: 2000,
       phone: "670000000",
       medium: "mobile money",
@@ -1765,17 +1700,45 @@ test("Fapshi payment start uses only sandbox credentials and documented test num
   }
 });
 
-test("uncertain Fapshi initiation errors keep the order reserved to prevent duplicate requests", async () => {
+test("lost Fapshi initiation responses reconcile by attempt ID without creating a duplicate prompt", async () => {
   const database = await createTestDatabase();
   const macAddress = "02:00:00:00:00:01";
   await createPendingOrder(database, "FC-SANDBOX-UNCERTAIN");
   const originalFetch = globalThis.fetch;
-  let calls = 0;
+  let directCalls = 0;
+  let lookupCalls = 0;
+  let initiatedUserId;
   const originalConsoleError = console.error;
   console.error = () => {};
-  globalThis.fetch = async () => {
-    calls += 1;
-    return new Response("temporary provider error", { status: 503 });
+  globalThis.fetch = async (url, options) => {
+    if (url === "https://sandbox.fapshi.com/direct-pay") {
+      directCalls += 1;
+      initiatedUserId = JSON.parse(options.body).userId;
+      throw new Error("connection closed after provider accepted the request");
+    }
+    if (url === `https://sandbox.fapshi.com/transaction/${initiatedUserId}`) {
+      lookupCalls += 1;
+      return Response.json([{
+        transId: "FAPSHI-RECOVERED-1",
+        userId: initiatedUserId,
+        externalId: "FC-SANDBOX-UNCERTAIN",
+        transType: "Collection",
+        amount: 2000,
+        medium: "mobile money",
+      }]);
+    }
+    if (url === "https://sandbox.fapshi.com/payment-status/FAPSHI-RECOVERED-1") {
+      return Response.json({
+        transId: "FAPSHI-RECOVERED-1",
+        userId: initiatedUserId,
+        externalId: "FC-SANDBOX-UNCERTAIN",
+        transType: "Collection",
+        amount: 2000,
+        status: "SUCCESSFUL",
+        medium: "mobile money",
+      });
+    }
+    throw new Error(`Unexpected Fapshi request: ${url}`);
   };
 
   try {
@@ -1791,15 +1754,20 @@ test("uncertain Fapshi initiation errors keep the order reserved to prevent dupl
       FAPSHI_API_KEY: "sandbox-key",
     };
     const first = await worker.fetch(request(), env);
-    const retry = await worker.fetch(request(), env);
-
     assert.equal(first.status, 503);
-    assert.equal(retry.status, 200);
-    assert.equal(calls, 1);
-    assert.equal(
-      database.prepare("SELECT status FROM payments").get().status,
-      "pending",
+    const check = await worker.fetch(
+      new Request(`https://app.test/api/orders/FC-SANDBOX-UNCERTAIN/payment?mac=${encodeURIComponent(macAddress)}`),
+      env,
     );
+    assert.equal(check.status, 200);
+    assert.deepEqual(await check.json(), { paymentStatus: "successful", orderStatus: "paid" });
+    assert.equal(directCalls, 1);
+    assert.equal(lookupCalls, 1);
+    assert.equal(
+      database.prepare("SELECT provider_transaction_id FROM payments").get().provider_transaction_id,
+      "FAPSHI-RECOVERED-1",
+    );
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 1);
   } finally {
     console.error = originalConsoleError;
     globalThis.fetch = originalFetch;
@@ -2155,12 +2123,308 @@ test("customer registration rejects duplicate email addresses", async () => {
   }
 });
 
+test("customers can register without email and a new sign-in replaces the previous web session", async () => {
+  const database = await createTestDatabase();
+  const env = { DB: new LocalD1(database) };
+  const origin = "https://app.test";
+
+  try {
+    const registration = await worker.fetch(
+      new Request(`${origin}/api/account/register`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          fullName: "No Email Customer",
+          username: "no-email-user",
+          email: "",
+          password: "customer-test-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(registration.status, 201);
+    const registered = await registration.json();
+    assert.equal(registered.customer.username, "no-email-user");
+    assert.equal(registered.customer.email, null);
+    assert.equal(registered.emailVerification, "not_provided");
+    const passwordHash = database
+      .prepare("SELECT password_hash FROM customers WHERE username = ?")
+      .get("no-email-user").password_hash;
+    assert.match(passwordHash, /^pbkdf2-sha256\$100000\$/);
+
+    const secondRegistration = await worker.fetch(
+      new Request(`${origin}/api/account/register`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          fullName: "Another No Email Customer",
+          username: "another-no-email-user",
+          email: "",
+          password: "another-customer-test-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(secondRegistration.status, 201);
+    const storedEmail = database
+      .prepare("SELECT email FROM customers WHERE username = ?")
+      .get("no-email-user").email;
+    assert.equal(storedEmail, null);
+
+    const login = async () => worker.fetch(
+      new Request(`${origin}/api/account/login`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          login: "NO-EMAIL-USER",
+          password: "customer-test-password-2026",
+        }),
+      }),
+      env,
+    );
+    const firstLogin = await login();
+    const firstCookie = firstLogin.headers.get("set-cookie").split(";")[0];
+    const secondLogin = await login();
+    const secondCookie = secondLogin.headers.get("set-cookie").split(";")[0];
+    assert.equal(firstLogin.status, 200);
+    assert.equal(secondLogin.status, 200);
+
+    const previousSession = await worker.fetch(
+      new Request(`${origin}/api/account/session`, { headers: { cookie: firstCookie } }),
+      env,
+    );
+    const currentSession = await worker.fetch(
+      new Request(`${origin}/api/account/session`, { headers: { cookie: secondCookie } }),
+      env,
+    );
+    assert.equal((await previousSession.json()).authenticated, false);
+    assert.equal((await currentSession.json()).authenticated, true);
+  } finally {
+    database.close();
+  }
+});
+
+test("username migration preserves existing customer sessions, orders, and entitlements", async () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    for (const migrationName of [
+      "0001_initial_schema.sql",
+      "0002_admin_login_attempts.sql",
+      "0003_admin_session_version.sql",
+      "0004_admin_invitations.sql",
+      "0005_fapshi_sandbox.sql",
+      "0006_vouchers.sql",
+      "0007_subscription_expiry.sql",
+      "0008_customer_accounts_households.sql",
+      "0009_customer_email_security.sql",
+    ]) {
+      const migration = await readFile(
+        new URL(`../migrations/${migrationName}`, import.meta.url),
+        "utf8",
+      );
+      database.exec(migration);
+    }
+
+    database.prepare(
+      `INSERT INTO customers (id, email, full_name, password_hash)
+       VALUES ('123e4567-e89b-12d3-a456-426614174000',
+               'Legacy@Example.com', 'Legacy Customer', 'existing-hash')`,
+    ).run();
+    database.prepare(
+      `INSERT INTO customer_sessions
+         (id, customer_id, token_hash, expires_at, last_seen_at)
+       VALUES ('legacy-session', '123e4567-e89b-12d3-a456-426614174000', 'legacy-token-hash',
+               '2099-01-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z')`,
+    ).run();
+    database.prepare(
+      `INSERT INTO access_entitlements
+         (id, customer_id, entitlement_type, source_id, status, starts_at)
+       VALUES ('legacy-entitlement', '123e4567-e89b-12d3-a456-426614174000',
+               'household', 'legacy-source',
+               'active', '2026-10-01T00:00:00.000Z')`,
+    ).run();
+    database.prepare(
+      "INSERT INTO devices (id, mac_address) VALUES ('legacy-device', '02:00:00:00:00:19')",
+    ).run();
+    database.prepare(
+      `INSERT INTO orders
+         (id, reference, customer_id, device_id, plan_id, phone_number,
+          payment_network, amount_xaf)
+       VALUES ('legacy-order', 'FC-LEGACY-ORDER', '123e4567-e89b-12d3-a456-426614174000',
+               'legacy-device', '10-day', '+237670000000', 'mtn', 2000)`,
+    ).run();
+
+    const migration = await readFile(
+      new URL("../migrations/0010_customer_usernames.sql", import.meta.url),
+      "utf8",
+    );
+    database.exec(migration);
+
+    const customer = database.prepare(
+      "SELECT username, email, must_change_password FROM customers WHERE id = '123e4567-e89b-12d3-a456-426614174000'",
+    ).get();
+    assert.match(customer.username, /^legacy-[a-f0-9]{16}$/);
+    assert.equal(customer.email, "Legacy@Example.com");
+    assert.equal(customer.must_change_password, 0);
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM customer_sessions").get().count, 1);
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM access_entitlements").get().count, 1);
+    assert.equal(
+      database.prepare("SELECT customer_id FROM orders WHERE id = 'legacy-order'").get().customer_id,
+      "123e4567-e89b-12d3-a456-426614174000",
+    );
+    assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    database.close();
+  }
+});
+
+test("admin creates non-expiring family Wi-Fi logins without creating website accounts", async () => {
+  const database = await createTestDatabase();
+  const env = {
+    DB: new LocalD1(database),
+    ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
+  };
+  const origin = "https://app.test";
+
+  try {
+    const ownerRegistration = await worker.fetch(
+      new Request(origin + "/api/account/register", {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          fullName: "Household Owner",
+          username: "household-owner",
+          email: "owner@example.com",
+          password: "customer-test-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(ownerRegistration.status, 201);
+
+    const setup = await seedTestAdmin(database);
+    assert.equal(setup.status, 201);
+    const adminLogin = await worker.fetch(
+      new Request(origin + "/api/admin/login", {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({ username: "owner", password: "a-long-test-password-2026" }),
+      }),
+      env,
+    );
+    assert.equal(adminLogin.status, 200);
+    const cookie = adminLogin.headers.get("set-cookie").split(";")[0];
+
+    const householdResponse = await worker.fetch(
+      new Request(origin + "/api/admin/households", {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({ name: "Family", ownerLogin: "household-owner" }),
+      }),
+      env,
+    );
+    assert.equal(householdResponse.status, 201);
+    const household = (await householdResponse.json()).household;
+    const endpoint = origin + "/api/admin/households/" + household.id + "/wifi-members";
+    const customerCountBefore = database.prepare("SELECT COUNT(*) AS count FROM customers").get().count;
+
+    const invalidName = await worker.fetch(
+      new Request(endpoint, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({ memberName: "A" }),
+      }),
+      env,
+    );
+    assert.equal(invalidName.status, 400);
+
+    const wrongOrigin = await worker.fetch(
+      new Request(endpoint, {
+        method: "POST",
+        headers: { origin: "https://attacker.test", cookie, "content-type": "application/json" },
+        body: JSON.stringify({ memberName: "Family Member" }),
+      }),
+      env,
+    );
+    assert.equal(wrongOrigin.status, 403);
+
+    const createdResponse = await worker.fetch(
+      new Request(endpoint, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({ memberName: "Family Member" }),
+      }),
+      env,
+    );
+    assert.equal(createdResponse.status, 201);
+    const created = await createdResponse.json();
+    assert.equal(created.routerConnected, false);
+    assert.equal(created.member.name, "Family Member");
+    assert.equal(created.member.status, "active");
+    assert.match(created.credentials.wifiUsername, /^[A-HJ-NP-Za-km-np-z2-9]{5}$/);
+    assert.match(created.credentials.wifiPassword, /^[A-HJ-NP-Za-km-np-z2-9]{5}$/);
+    assert.deepEqual(Object.keys(created.credentials).sort(), ["wifiPassword", "wifiUsername"]);
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM customers").get().count, customerCountBefore);
+
+    const stored = database.prepare(
+      "SELECT household_id, member_name, username, password_hash, status, revoked_at FROM household_wifi_credentials WHERE id = ?",
+    ).get(created.member.id);
+    assert.equal(stored.household_id, household.id);
+    assert.equal(stored.member_name, "Family Member");
+    assert.equal(stored.username, created.credentials.wifiUsername);
+    assert.notEqual(stored.password_hash, created.credentials.wifiPassword);
+    assert.equal(stored.status, "active");
+    assert.equal(stored.revoked_at, null);
+
+    const listedResponse = await worker.fetch(new Request(endpoint, { headers: { cookie } }), env);
+    assert.equal(listedResponse.status, 200);
+    const listed = await listedResponse.json();
+    assert.equal(listed.members.length, 1);
+    assert.equal(listed.members[0].username, created.credentials.wifiUsername);
+    assert.equal("wifiPassword" in listed.members[0], false);
+
+    const householdList = await worker.fetch(
+      new Request(origin + "/api/admin/households", { headers: { cookie } }),
+      env,
+    );
+    const listedHousehold = (await householdList.json()).households.find((item) => item.id === household.id);
+    assert.equal(listedHousehold.activeMembers, 1);
+
+    const revokePath = origin + "/api/admin/household-wifi-credentials/" + created.member.id + "/revoke";
+    const revoked = await worker.fetch(
+      new Request(revokePath, { method: "POST", headers: { origin, cookie } }),
+      env,
+    );
+    assert.equal(revoked.status, 200);
+    assert.equal((await revoked.json()).routerConnected, false);
+    const duplicateRevoke = await worker.fetch(
+      new Request(revokePath, { method: "POST", headers: { origin, cookie } }),
+      env,
+    );
+    assert.equal(duplicateRevoke.status, 409);
+    assert.equal(
+      database.prepare("SELECT status FROM household_wifi_credentials WHERE id = ?").get(created.member.id).status,
+      "revoked",
+    );
+
+    const audit = database.prepare(
+      "SELECT action, details FROM account_audit_logs WHERE action IN ('household_wifi_credential_issued', 'household_wifi_credential_revoked') ORDER BY action",
+    ).all();
+    assert.deepEqual(audit.map((entry) => entry.action), [
+      "household_wifi_credential_issued",
+      "household_wifi_credential_revoked",
+    ]);
+    assert.equal(audit.some((entry) => entry.details.includes(created.credentials.wifiPassword)), false);
+  } finally {
+    database.close();
+  }
+});
+
 
 test("admin can create a household and approve a family member's unlimited entitlement", async () => {
   const database = await createTestDatabase();
   const env = {
     DB: new LocalD1(database),
-    ADMIN_SETUP_TOKEN: "test-admin-setup-token-that-is-long-enough-123",
     ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
   };
   const origin = "https://app.test";
@@ -2185,19 +2449,7 @@ test("admin can create a household and approve a family member's unlimited entit
     await registerCustomer("Household Owner", "owner@example.com");
     await registerCustomer("Family Member", "member@example.com");
 
-    const setup = await worker.fetch(
-      new Request(`${origin}/api/admin/setup`, {
-        method: "POST",
-        headers: { origin, "content-type": "application/json" },
-        body: JSON.stringify({
-          setupToken: env.ADMIN_SETUP_TOKEN,
-          username: "owner",
-          fullName: "FastConnect Owner",
-          password: "a-long-test-password-2026",
-        }),
-      }),
-      env,
-    );
+    const setup = await seedTestAdmin(database);
     assert.equal(setup.status, 201);
 
     const login = await worker.fetch(
@@ -2227,6 +2479,37 @@ test("admin can create a household and approve a family member's unlimited entit
     const householdId = createdPayload.household.id;
     assert.equal(createdPayload.ownerAccess, "approved");
 
+    const listedMemberships = await worker.fetch(
+      new Request(`${origin}/api/admin/household-memberships`, {
+        headers: { origin, cookie },
+      }),
+      env,
+    );
+    assert.equal(listedMemberships.status, 200);
+    const ownerMembership = (await listedMemberships.json()).memberships.find(
+      (membership) =>
+        membership.household.id === householdId &&
+        membership.customer.name === "Household Owner",
+    );
+    assert.equal(ownerMembership.isOwner, true);
+
+    const revokedOwner = await worker.fetch(
+      new Request(`${origin}/api/admin/household-memberships/${ownerMembership.id}/revoke`, {
+        method: "POST",
+        headers: { origin, cookie },
+      }),
+      env,
+    );
+    assert.equal(revokedOwner.status, 409);
+    assert.match((await revokedOwner.json()).error, /owner cannot be removed/i);
+    assert.equal(
+      database.prepare(
+        `SELECT status FROM access_entitlements
+         WHERE source_id = ? AND entitlement_type = 'household'`,
+      ).get(ownerMembership.id).status,
+      "active",
+    );
+
     const added = await worker.fetch(
       new Request(`${origin}/api/admin/households/${householdId}/members`, {
         method: "POST",
@@ -2247,7 +2530,18 @@ test("admin can create a household and approve a family member's unlimited entit
       env,
     );
     assert.equal(approved.status, 200);
-    assert.equal((await approved.json()).access, "unlimited_household");
+    const approvedPayload = await approved.json();
+    assert.equal(approvedPayload.access, "unlimited_household");
+    assert.match(approvedPayload.credentials.wifiUsername, /^[A-HJ-NP-Za-km-np-z2-9]{5}$/);
+    assert.match(approvedPayload.credentials.wifiPassword, /^[A-HJ-NP-Za-km-np-z2-9]{5}$/);
+    const approvedWifiCredential = database.prepare(
+      `SELECT customer_wifi_credentials.username, customer_wifi_credentials.password_hash
+       FROM customer_wifi_credentials
+       JOIN customers ON customers.id = customer_wifi_credentials.customer_id
+       WHERE customers.email = 'member@example.com'`,
+    ).get();
+    assert.equal(approvedWifiCredential.username, approvedPayload.credentials.wifiUsername);
+    assert.notEqual(approvedWifiCredential.password_hash, approvedPayload.credentials.wifiPassword);
 
     const entitlement = database.prepare(
       `SELECT access_entitlements.status, access_entitlements.expires_at,
@@ -2259,6 +2553,23 @@ test("admin can create a household and approve a family member's unlimited entit
     assert.equal(entitlement.status, "active");
     assert.equal(entitlement.expires_at, null);
     assert.equal(entitlement.entitlement_type, "household");
+
+    const revokedMember = await worker.fetch(
+      new Request(`${origin}/api/admin/household-memberships/${addedPayload.membership.id}/revoke`, {
+        method: "POST",
+        headers: { origin, cookie },
+      }),
+      env,
+    );
+    assert.equal(revokedMember.status, 200);
+    assert.equal((await revokedMember.json()).revoked, true);
+    assert.equal(
+      database.prepare(
+        `SELECT status FROM access_entitlements
+         WHERE source_id = ? AND entitlement_type = 'household'`,
+      ).get(addedPayload.membership.id).status,
+      "revoked",
+    );
   } finally {
     database.close();
   }
@@ -2404,7 +2715,7 @@ test("signed-in customer checkout owns the order and resulting subscription", as
     );
     assert.equal(unauthenticated.status, 401);
 
-    const createOrder = await worker.fetch(
+    const missingWifiCredentials = await worker.fetch(
       new Request(`${origin}/api/account/orders`, {
         method: "POST",
         headers: { "content-type": "application/json", origin, cookie },
@@ -2417,6 +2728,23 @@ test("signed-in customer checkout owns the order and resulting subscription", as
       }),
       env,
     );
+    assert.equal(missingWifiCredentials.status, 400);
+
+    const createOrder = await worker.fetch(
+      new Request(`${origin}/api/account/orders`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin, cookie },
+        body: JSON.stringify({
+          planId: "10-day",
+          macAddress: "02:00:00:00:00:01",
+          phoneNumber: "670000000",
+          paymentNetwork: "mtn",
+          wifiUsername: "wifi-customer",
+          wifiPassword: "separate-wifi-password",
+        }),
+      }),
+      env,
+    );
     const orderPayload = await createOrder.json();
     assert.equal(createOrder.status, 201);
     const storedOrder = database
@@ -2424,6 +2752,73 @@ test("signed-in customer checkout owns the order and resulting subscription", as
       .get(orderPayload.order.reference);
     assert.equal(storedOrder.customer_id, customer.id);
     assert.equal(storedOrder.status, "pending");
+    const storedWifiCredentials = database
+      .prepare(
+        `SELECT pending_subscription_wifi_credentials.username,
+                pending_subscription_wifi_credentials.password_hash
+         FROM pending_subscription_wifi_credentials
+         JOIN orders ON orders.id = pending_subscription_wifi_credentials.order_id
+         WHERE orders.reference = ?`,
+      )
+      .get(orderPayload.order.reference);
+    assert.equal(storedWifiCredentials.username, "wifi-customer");
+    assert.match(storedWifiCredentials.password_hash, /^pbkdf2-sha256\$/);
+    assert.notEqual(storedWifiCredentials.password_hash, "separate-wifi-password");
+
+    const secondRegister = await worker.fetch(
+      new Request(`${origin}/api/account/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin },
+        body: JSON.stringify({
+          fullName: "Second Checkout Customer",
+          username: "second-checkout",
+          email: "second-checkout@example.com",
+          password: "second-customer-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(secondRegister.status, 201);
+    const { customer: secondCustomer } = await secondRegister.json();
+    const secondLogin = await worker.fetch(
+      new Request(`${origin}/api/account/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin },
+        body: JSON.stringify({
+          login: "second-checkout",
+          password: "second-customer-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(secondLogin.status, 200);
+    const secondCookie = secondLogin.headers.get("set-cookie").split(";")[0];
+    const duplicateWifiUsername = await worker.fetch(
+      new Request(`${origin}/api/account/orders`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin,
+          cookie: secondCookie,
+        },
+        body: JSON.stringify({
+          planId: "10-day",
+          macAddress: "02:00:00:00:00:02",
+          phoneNumber: "670000000",
+          paymentNetwork: "mtn",
+          wifiUsername: "wifi-customer",
+          wifiPassword: "another-wifi-password",
+        }),
+      }),
+      env,
+    );
+    assert.equal(duplicateWifiUsername.status, 409);
+    assert.equal(
+      database
+        .prepare("SELECT COUNT(*) AS count FROM orders WHERE customer_id = ?")
+        .get(secondCustomer.id).count,
+      0,
+    );
 
     const fakeFapshi = createFakeFapshi({
       db: new LocalD1(database),
@@ -2491,6 +2886,15 @@ test("account access check allows reconnect only while account access is active"
     assert.equal(login.status, 200);
     const cookie = login.headers.get("set-cookie").split(";")[0];
 
+    const noAccessResponse = await worker.fetch(
+      new Request(`${origin}/api/account/access`, { headers: { cookie } }),
+      env,
+    );
+    const noAccess = await noAccessResponse.json();
+    assert.equal(noAccessResponse.status, 200);
+    assert.equal(noAccess.canReconnect, false);
+    assert.equal(noAccess.expiredAccess, null);
+
     await createActiveTestSubscription(database, "FC-RECONNECT-ACTIVE");
     database.prepare(
       `UPDATE subscriptions
@@ -2526,6 +2930,475 @@ test("account access check allows reconnect only while account access is active"
     const expired = await expiredResponse.json();
     assert.equal(expired.canReconnect, false);
     assert.equal(expired.access, null);
+    assert.deepEqual(expired.expiredAccess, {
+      type: "subscription",
+      planName: "10-Day Plan",
+      expiresAt: "2020-01-01T00:00:00.000Z",
+    });
+    assert.match(expired.message, /bundle expired.*choose a new plan/i);
+  } finally {
+    database.close();
+  }
+});
+
+
+test("email verification and password reset use expiring one-time tokens and revoke sessions", async () => {
+  const database = await createTestDatabase();
+  const origin = "https://app.test";
+  const env = {
+    DB: new LocalD1(database),
+    RESEND_API_KEY: "test-resend-key",
+    EMAIL_FROM: "FastConnect Test <test@example.com>",
+  };
+  const originalFetch = globalThis.fetch;
+  const deliveredMessages = [];
+
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "https://api.resend.com/emails");
+    assert.equal(options.headers.authorization, "Bearer test-resend-key");
+    deliveredMessages.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ id: "test-email-id" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const registration = await worker.fetch(
+      new Request(`${origin}/api/account/register`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          fullName: "Email Test Customer",
+          email: "email-test@example.com",
+          password: "customer-test-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(registration.status, 201);
+    assert.equal((await registration.json()).emailVerification, "sent");
+    assert.equal(deliveredMessages.length, 1);
+    assert.match(deliveredMessages[0].subject, /verify/i);
+    assert.equal(database.prepare("SELECT email_verified_at FROM customers").get().email_verified_at, null);
+
+    const verificationToken = new URL(
+      deliveredMessages[0].text.match(/https:\/\/[^\s]+/)[0],
+    ).searchParams.get("verifyEmail");
+    assert.ok(verificationToken);
+    const verify = () => worker.fetch(
+      new Request(`${origin}/api/account/verify-email`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({ token: verificationToken }),
+      }),
+      env,
+    );
+    assert.equal((await verify()).status, 200);
+    assert.ok(database.prepare("SELECT email_verified_at FROM customers").get().email_verified_at);
+    assert.equal((await verify()).status, 400);
+
+    const login = await worker.fetch(
+      new Request(`${origin}/api/account/login`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "email-test@example.com",
+          password: "customer-test-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(login.status, 200);
+    const sessionCookie = login.headers.get("set-cookie").split(";")[0];
+
+    const requestReset = await worker.fetch(
+      new Request(`${origin}/api/account/password-reset/request`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({ email: "email-test@example.com" }),
+      }),
+      env,
+    );
+    assert.equal(requestReset.status, 200);
+    assert.equal(deliveredMessages.length, 2);
+    assert.match(deliveredMessages[1].subject, /reset/i);
+
+    const resetToken = new URL(
+      deliveredMessages[1].text.match(/https:\/\/[^\s]+/)[0],
+    ).searchParams.get("resetPassword");
+    assert.ok(resetToken);
+    const reset = () => worker.fetch(
+      new Request(`${origin}/api/account/password-reset/confirm`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          token: resetToken,
+          password: "new-customer-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal((await reset()).status, 200);
+    assert.equal((await reset()).status, 400);
+
+    const oldSession = await worker.fetch(
+      new Request(`${origin}/api/account/session`, { headers: { cookie: sessionCookie } }),
+      env,
+    );
+    assert.equal((await oldSession.json()).authenticated, false);
+
+    const oldPasswordLogin = await worker.fetch(
+      new Request(`${origin}/api/account/login`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "email-test@example.com",
+          password: "customer-test-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(oldPasswordLogin.status, 401);
+
+    const newPasswordLogin = await worker.fetch(
+      new Request(`${origin}/api/account/login`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "email-test@example.com",
+          password: "new-customer-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(newPasswordLogin.status, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
+    database.close();
+  }
+});
+
+test("password reset response does not disclose whether an account exists", async () => {
+  const database = await createTestDatabase();
+  const env = { DB: new LocalD1(database) };
+  const origin = "https://app.test";
+  try {
+    const response = await worker.fetch(
+      new Request(`${origin}/api/account/password-reset/request`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({ email: "missing@example.com" }),
+      }),
+      env,
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      accepted: true,
+      message: "If an active account exists for that address, password-reset instructions will be sent.",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("purchase history reports payment state and a retry activates credentials on the same order", async () => {
+  const database = await createTestDatabase();
+  const origin = "https://app.test";
+  const env = {
+    DB: new LocalD1(database),
+    FAPSHI_API_USER: "sandbox-user",
+    FAPSHI_API_KEY: "sandbox-key",
+  };
+  const originalFetch = globalThis.fetch;
+  let directCalls = 0;
+  let orderReference;
+  globalThis.fetch = async (url) => {
+    if (url === "https://sandbox.fapshi.com/direct-pay") {
+      directCalls += 1;
+      return Response.json({ transId: `FAPSHI-PURCHASE-${directCalls}` });
+    }
+    const transId = url.split("/").at(-1);
+    assert.ok(["FAPSHI-PURCHASE-1", "FAPSHI-PURCHASE-2"].includes(transId));
+    return Response.json({
+      transId,
+      externalId: orderReference,
+      transType: "Collection",
+      amount: 2000,
+      status: transId.endsWith("-1") ? "FAILED" : "SUCCESSFUL",
+      medium: "mobile money",
+    });
+  };
+
+  try {
+    const registration = await worker.fetch(
+      new Request(`${origin}/api/account/register`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          fullName: "Payment History Customer",
+          username: "payment-history",
+          email: "payment-history@example.com",
+          password: "payment-history-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(registration.status, 201);
+    const login = await worker.fetch(
+      new Request(`${origin}/api/account/login`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({ login: "payment-history", password: "payment-history-password-2026" }),
+      }),
+      env,
+    );
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+
+    const created = await worker.fetch(
+      new Request(`${origin}/api/account/orders`, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({
+          planId: "10-day",
+          macAddress: "02:00:00:00:00:31",
+          phoneNumber: "670000000",
+          paymentNetwork: "mtn",
+          wifiUsername: "payment-history-wifi",
+          wifiPassword: "private-wifi-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(created.status, 201);
+    const { order } = await created.json();
+    orderReference = order.reference;
+    assert.equal(order.reference.length > 0, true);
+
+    const historyRequest = () => worker.fetch(
+      new Request(`${origin}/api/account/orders`, { headers: { cookie } }),
+      env,
+    );
+    const initialHistory = await historyRequest();
+    assert.equal(initialHistory.status, 200);
+    assert.equal((await initialHistory.json()).orders[0].paymentStatus, "not_started");
+
+    const paymentUrl = `${origin}/api/orders/${encodeURIComponent(order.reference)}/payment`;
+    const startRequest = () => worker.fetch(
+      new Request(paymentUrl, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env,
+    );
+    assert.equal((await startRequest()).status, 200);
+
+    const checkRequest = () => worker.fetch(
+      new Request(paymentUrl, { headers: { cookie } }),
+      env,
+    );
+    const failedCheck = await checkRequest();
+    assert.equal(failedCheck.status, 200);
+    assert.equal((await failedCheck.json()).paymentStatus, "failed");
+    const failedHistory = await historyRequest();
+    const failedOrder = (await failedHistory.json()).orders[0];
+    assert.equal(failedOrder.paymentStatus, "failed");
+    assert.equal(failedOrder.paymentAttempts, 1);
+    assert.equal(
+      database.prepare("SELECT COUNT(*) AS count FROM pending_subscription_wifi_credentials").get().count,
+      1,
+    );
+
+    assert.equal((await startRequest()).status, 200);
+    const successfulCheck = await checkRequest();
+    assert.equal(successfulCheck.status, 200);
+    assert.deepEqual(await successfulCheck.json(), { paymentStatus: "successful", orderStatus: "paid" });
+    const finalHistory = await historyRequest();
+    const paidOrder = (await finalHistory.json()).orders[0];
+    assert.equal(paidOrder.orderStatus, "paid");
+    assert.equal(paidOrder.paymentStatus, "successful");
+    assert.equal(paidOrder.paymentAttempts, 2);
+    assert.equal(directCalls, 2);
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 1);
+    assert.deepEqual(
+      { ...database.prepare("SELECT username FROM subscription_wifi_credentials").get() },
+      { username: "payment-history-wifi" },
+    );
+    assert.equal(
+      database.prepare("SELECT COUNT(*) AS count FROM pending_subscription_wifi_credentials").get().count,
+      0,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    database.close();
+  }
+});
+
+test("admin issues separate guest Wi-Fi credentials for at most five days and can revoke them", async () => {
+  const database = await createTestDatabase();
+  const env = {
+    DB: new LocalD1(database),
+    ADMIN_SESSION_SECRET: "test-admin-session-secret-that-is-long-enough-123",
+  };
+  const origin = "https://app.test";
+
+  try {
+    const registration = await worker.fetch(
+      new Request(`${origin}/api/account/register`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          fullName: "Guest Access Owner",
+          username: "guest-owner",
+          email: "guest-owner@example.com",
+          password: "guest-owner-account-password-2026",
+        }),
+      }),
+      env,
+    );
+    assert.equal(registration.status, 201);
+
+    const setup = await seedTestAdmin(database);
+    assert.equal(setup.status, 201);
+    const login = await worker.fetch(
+      new Request(`${origin}/api/admin/login`, {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({ username: "owner", password: "a-long-test-password-2026" }),
+      }),
+      env,
+    );
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    assert.equal(login.status, 200);
+
+    const householdResponse = await worker.fetch(
+      new Request(`${origin}/api/admin/households`, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({ name: "Guest Family", ownerLogin: "guest-owner" }),
+      }),
+      env,
+    );
+    assert.equal(householdResponse.status, 201);
+    const household = (await householdResponse.json()).household;
+    const endpoint = `${origin}/api/admin/households/${household.id}/guest-wifi-credentials`;
+    const unauthenticated = await worker.fetch(new Request(endpoint), env);
+    assert.equal(unauthenticated.status, 401);
+
+    const invalidDuration = await worker.fetch(
+      new Request(endpoint, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({ guestName: "Visitor", durationDays: "6" }),
+      }),
+      env,
+    );
+    const wrongOrigin = await worker.fetch(
+      new Request(endpoint, {
+        method: "POST",
+        headers: { origin: "https://attacker.test", cookie, "content-type": "application/json" },
+        body: JSON.stringify({ guestName: "Visitor", durationDays: "5" }),
+      }),
+      env,
+    );
+    assert.equal(invalidDuration.status, 400);
+    assert.equal(wrongOrigin.status, 403);
+
+    const createResponse = await worker.fetch(
+      new Request(endpoint, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({ guestName: "Auntie", durationDays: "5" }),
+      }),
+      env,
+    );
+    assert.equal(createResponse.status, 201);
+    const created = await createResponse.json();
+    assert.equal(created.routerConnected, false);
+    const guestWifiCredentialPattern = /^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789]{5}$/;
+    assert.match(created.credential.username, guestWifiCredentialPattern);
+    assert.match(created.credential.password, guestWifiCredentialPattern);
+
+    const stored = database.prepare(
+      `SELECT username, password_hash, status, expires_at, created_at
+       FROM guest_wifi_credentials WHERE id = ?`,
+    ).get(created.credential.id);
+    assert.equal(stored.username, created.credential.username);
+    assert.notEqual(stored.password_hash, created.credential.password);
+    assert.equal(stored.status, "active");
+    assert.equal(
+      new Date(stored.expires_at).getTime() - new Date(stored.created_at).getTime(),
+      5 * 24 * 60 * 60 * 1000,
+    );
+    assert.throws(() => database.prepare(
+      `UPDATE guest_wifi_credentials
+       SET expires_at = datetime(created_at, '+6 days') WHERE username = ?`,
+    ).run(created.credential.username), /CHECK constraint failed/);
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM customers").get().count, 1);
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM subscriptions").get().count, 0);
+
+    const listedResponse = await worker.fetch(new Request(endpoint, { headers: { cookie } }), env);
+    assert.equal(listedResponse.status, 200);
+    const listed = await listedResponse.json();
+    assert.equal(listed.credentials.length, 1);
+    assert.equal(listed.credentials[0].username, created.credential.username);
+    assert.equal("password" in listed.credentials[0], false);
+    assert.equal(JSON.stringify(listed).includes(created.credential.password), false);
+
+    const revokePath = `${origin}/api/admin/guest-wifi-credentials/${created.credential.id}/revoke`;
+    const revoke = await worker.fetch(
+      new Request(revokePath, { method: "POST", headers: { origin, cookie } }),
+      env,
+    );
+    assert.equal(revoke.status, 200);
+    assert.equal((await revoke.json()).routerConnected, false);
+    const duplicateRevoke = await worker.fetch(
+      new Request(revokePath, { method: "POST", headers: { origin, cookie } }),
+      env,
+    );
+    assert.equal(duplicateRevoke.status, 409);
+
+    const secondResponse = await worker.fetch(
+      new Request(endpoint, {
+        method: "POST",
+        headers: { origin, cookie, "content-type": "application/json" },
+        body: JSON.stringify({ guestName: "Uncle", durationDays: "1" }),
+      }),
+      env,
+    );
+    const second = await secondResponse.json();
+    assert.equal(secondResponse.status, 201);
+    database.prepare(
+      `UPDATE guest_wifi_credentials
+       SET created_at = datetime('now', '-7 days'),
+           expires_at = datetime('now', '-6 days')
+       WHERE id = ?`,
+    ).run(second.credential.id);
+    const expiredListResponse = await worker.fetch(new Request(endpoint, { headers: { cookie } }), env);
+    assert.equal(expiredListResponse.status, 200);
+    const expiredList = await expiredListResponse.json();
+    assert.equal(
+      expiredList.credentials.find((credential) => credential.id === second.credential.id).status,
+      "expired",
+    );
+
+    const auditActions = database.prepare(
+      `SELECT action, details FROM account_audit_logs
+       WHERE action IN ('guest_wifi_credential_issued', 'guest_wifi_credential_revoked')
+       ORDER BY action`,
+    ).all();
+    assert.deepEqual(auditActions.map((entry) => entry.action), [
+      "guest_wifi_credential_issued",
+      "guest_wifi_credential_issued",
+      "guest_wifi_credential_revoked",
+    ]);
+    assert.equal(
+      auditActions.some((entry) => entry.details.includes(created.credential.password)),
+      false,
+    );
+    assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
     database.close();
   }

@@ -67,7 +67,7 @@ function setupPasswordVisibility() {
       const showPassword = input.type === 'password';
       input.type = showPassword ? 'text' : 'password';
       button.setAttribute('aria-pressed', String(showPassword));
-      const fieldName = input.name === 'setupToken' ? 'one-time setup token' : 'password';
+      const fieldName = 'password';
       button.setAttribute(
         'aria-label',
         `${showPassword ? 'Hide' : 'Show'} ${fieldName}`,
@@ -94,29 +94,6 @@ async function setupLoginPage() {
         body: JSON.stringify(formValues(form)),
       });
       window.location.assign('/admin/');
-    } catch (error) {
-      setAdminMessage(error.message, 'error');
-      submit.disabled = false;
-    }
-  });
-}
-
-async function setupAdminBootstrap() {
-  const form = document.querySelector('#admin-setup-form');
-  if (!form) return;
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const submit = form.querySelector('button[type="submit"]');
-    submit.disabled = true;
-    setAdminMessage('Creating the administrator…');
-    try {
-      await adminRequest('/api/admin/setup', {
-        method: 'POST',
-        body: JSON.stringify(formValues(form)),
-      });
-      form.reset();
-      setAdminMessage('Administrator created. Sign in with the username and password you just set.', 'success');
-      window.setTimeout(() => window.location.assign('/admin/login.html'), 1200);
     } catch (error) {
       setAdminMessage(error.message, 'error');
       submit.disabled = false;
@@ -449,7 +426,7 @@ function renderVoucherPreview(container, plans) {
         <p class="eyebrow">Voucher code</p>
         <p id="voucher-generated-code" class="price voucher-code"></p>
         <p id="voucher-generated-details" class="field-hint"></p>
-        <div class="inline-note"><span>This code is not redeemable yet. Voucher redemption and Wi-Fi activation remain disabled until the router is integrated.</span></div>
+        <div class="inline-note"><span>This code is for admin records after cash has been collected. Voucher redemption is not part of checkout.</span></div>
       </article>
     </section>
     <section class="surface spaced">
@@ -994,7 +971,6 @@ async function setupAdminPasswordChange() {
 }
 
 setupLoginPage();
-setupAdminBootstrap();
 setupAdminControls();
 setupPasswordVisibility();
 setOwnerGreeting();

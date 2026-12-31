@@ -1,4 +1,4 @@
-# FastConnect Cloudflare development app
+﻿# FastConnect Cloudflare development app
 
 ## Deploying
 
@@ -18,39 +18,57 @@ configuration.
 The portal typography uses a self-hosted Manrope font; its SIL Open Font
 License is included at `portal/public/assets/fonts/OFL-Manrope.txt`.
 
-## Enabling administrator access
+## Customer email verification and password recovery
 
-Before deploying admin access, configure two Worker secrets in this directory:
-
-```powershell
-npx wrangler secret put ADMIN_SESSION_SECRET
-npx wrangler secret put ADMIN_SETUP_TOKEN
-```
-
-Enter a different cryptographically random value of at least 32 characters at
-each prompt. Keep both values private and do not put them in source files,
-command-line arguments, or chat. `ADMIN_SESSION_SECRET` must remain stable: rotating it invalidates existing
-sessions and prevents future voucher-code verification. Admin sign-in and
-first-admin setup return an explicit unavailable response if the required
-secrets are missing.
-
-After deploying and applying migrations, open
-`https://fastconnect-dev.mbuhfavour9.workers.dev/admin/setup.html` and enter the
-setup token to create the first admin. Use a unique password of at least 12
-characters. Setup can create only one admin; subsequent attempts are rejected.
-After creating the account, remove the setup secret:
+The customer account API can send verification and password-reset messages
+through Resend. Configure these Worker secrets before expecting delivery:
 
 ```powershell
-npx wrangler secret delete ADMIN_SETUP_TOKEN
+npx wrangler secret put RESEND_API_KEY
+npx wrangler secret put EMAIL_FROM
 ```
 
-Sign in at `/admin/login.html`. The family uses the same owner credentials to
-access the portal. Share them only among trusted family members and change the
-password if it is exposed.
+Use a Resend API key and a sender address on a domain that has been verified
+with Resend. The sender value should be a valid mailbox identity such as
+`FastConnect <accounts@your-verified-domain.example>`; do not use a Gmail
+recipient address as the sender unless the provider explicitly verifies and
+permits it. Customer email addresses, when supplied, are used as recipients
+for verification and password-reset messages.
+
+The verification link expires after 24 hours. Password-reset links expire
+after 30 minutes, are single-use, and successful password resets revoke all
+active customer web sessions. Reset requests use a generic response so the
+API does not disclose whether an email address belongs to an account. Requests
+are rate-limited per email address.
+
+Email is optional for customer accounts; customers sign in with a username.
+Without an email address, password recovery must be handled by an administrator.
+If email secrets are absent or the provider is unavailable, account creation
+still succeeds but no message is delivered. Email verification is currently
+recorded when the link is used; it is not yet a sign-in gate, preserving access
+for existing accounts while the rollout is tested. Configure and test delivery
+with a verified sender before production use.
+
+## Administrator access
+
+Admin sign-in uses the ADMIN_SESSION_SECRET Worker secret. Configure a different random value of at least 32 characters in local .dev.vars and in the deployed Worker environment. Keep it private and stable: rotating it invalidates existing sessions and prevents future voucher-code verification.
+
+Create the first admin from an interactive operator terminal after applying the D1 migrations. From this directory, run:
+
+~~~powershell
+npm run admin:create -- --local
+~~~
+
+The command asks for a username and display name, prompts for a password without echoing it, hashes it with the same PBKDF2 format used by admin sign-in, and inserts the first admin only when the `admins` table is empty. To initialize a remote D1 database deliberately, use `npm run admin:create -- --remote` from an authenticated operator terminal. This command does not deploy the Worker. The public setup page and setup API are removed; later admin access uses the normal sign-in page at `/admin/login.html`.
+
+The family uses the same owner credentials to access the portal. Share them only among trusted family members and change the password if it is exposed.
 
 The owner portal includes development views for devices, subscriptions,
 payments, vouchers, and audit events. Device approval, live payment processing,
-router access, and voucher redemption are not available. Metrics and records
+router access, and voucher redemption are not available. Voucher redemption is
+out of scope because it adds complexity to checkout and payment handling; cash
+vouchers are for administrator bookkeeping after cash has already been
+collected. Metrics and records
 come from the development database and do not represent live router or
 payment-provider activity. Sign-out revokes the current admin's existing
 sessions. Do not reuse a personal, email, or payment password for the admin
@@ -105,8 +123,12 @@ See Fapshi's official [sandbox environment and test-number
 guide](https://docs.fapshi.com/en/api-reference/preliminary-knowledge/environment),
 [direct payment endpoint](https://docs.fapshi.com/en/api-reference/endpoint/direct-pay),
 [payment status endpoint](https://docs.fapshi.com/en/api-reference/endpoint/payment-status),
+[transaction lookup by user ID](https://docs.fapshi.com/en/api-reference/endpoint/transaction-by-user),
 and [webhook guide](https://docs.fapshi.com/en/api-reference/endpoint/webhook)
-for current provider details.
+for current provider details. Each payment attempt sends a unique provider
+`userId`; if initiation times out, the worker looks up that attempt before
+letting the customer retry. Fapshi direct-pay does not deduplicate repeated
+requests, so the lookup is required to avoid sending duplicate prompts.
 
 The Payments and Audit log pages can filter the latest 100 development records
 by status/actor and date, then export the currently matching records as CSV.
@@ -135,19 +157,32 @@ the plan name, duration, and price, so creating a voucher locks that plan's
 name and duration while still allowing its price/description/availability to
 change for future use.
 
-Voucher redemption is deliberately disabled until the router arrives and is
-integrated. Creating or recording a voucher does not create a subscription or
-grant network access. A voucher code should not be handed to a customer as
-redeemable until the redemption flow is enabled and tested.
+Voucher redemption is out of scope because it adds complexity to checkout and
+payment handling. Creating or recording a voucher does not create a
+subscription or grant network access. Do not describe these codes as
+redeemable. Tenants continue to purchase subscriptions through the existing
+Mobile Money checkout.
 
 
-## Customer accounts foundation (migration 0008)
+## Customer accounts foundation (migrations 0008–0013)
 
-The customer-account foundation introduces a separate customer identity model alongside the existing development checkout. It adds password-hashed accounts, hashed opaque session tokens, HttpOnly session cookies, login throttling, and account audit events. The public account page is available at `/account.html`.
+The customer-account foundation introduces a separate customer identity model alongside the existing development checkout. It adds unique username sign-in, optional email, password-hashed accounts, hashed opaque session tokens, HttpOnly session cookies, login throttling, and account audit events. Existing email-based accounts keep their email login; new customers can sign in with their username or email. Sign-in is available at `/account.html`; account creation is on `/create-account.html`.
 
-The migration also establishes tables for household memberships, access entitlements, guest passes, and network-session tracking. These are schema foundations, not yet an enabled access-control product: household approval endpoints, guest-pass redemption, email verification/recovery, paid-order ownership, and live router session transfer still need implementation and integration tests. Existing orders and subscriptions are retained; their new `customer_id` columns are nullable so this migration does not invent owners for historical records.
+Selecting a bundle sends signed-out customers to account sign-in while preserving the selected bundle and any router-supplied device address. New customers can create an account from the sign-in link; after registration, the site signs them in and returns them to checkout. At checkout, customers choose a separate Wi-Fi username and password for that device; the page checks the account's subscriptions for the supplied device address and explains when the new seat will start. The password hash is held with the pending order and becomes a `subscription_wifi_credentials` record only after payment is confirmed; pending or failed payments do not create usable access. Failed or expired payment attempts can be retried on the same pending order. A payment request whose initiation result is uncertain remains pending and must be checked before another request can be started, avoiding duplicate provider requests. The account page lists purchase and payment status history with check/retry actions, and lists each subscription by device with its state and start/expiry times. Each paid subscription has its own Wi-Fi credential and expiry. A customer's subscriptions for different devices can be active at the same time. A renewal from the same device starts after its current paid period ends, while a new device's subscription starts when payment is confirmed. Customers can change that subscription's Wi-Fi password after confirming their current FastConnect password. Family access continues to use separately provisioned records in `customer_wifi_credentials`. Password changes are rate-limited and audited without recording the password. Because router authorization is not connected, changing a saved Wi-Fi password does not disconnect an existing router session. The captive Wi-Fi login screen is at `/wifi-login.html`, but credential verification and router authorization are not connected. An active website session or stored Wi-Fi credential alone never grants Wi-Fi access.
 
-A successful customer login revokes the account's prior browser session. The database also has a partial unique index intended to prevent more than one active network session per customer. That index is a safety guard, not a substitute for router-side enforcement. The MikroTik adapter must disconnect the old session and confirm the result before a new one is considered active.
+Admin-provisioned family members receive only a named Wi-Fi login; the admin
+does not create a FastConnect website account for them. Each non-expiring
+family login has an independently generated five-character username and
+password. The alphabet contains uppercase letters, lowercase letters, and
+digits, excluding visually ambiguous `I`, `O`, `l`, `o`, `0`, and `1`.
+Passwords are hashed, displayed only in the creation response, and never
+written to audit logs. Family members can be revoked from the Household access
+page. Guest Wi-Fi usernames and passwords use the same five-character format.
+This does not activate router access.
+
+The migrations establish tables for household memberships, household Wi-Fi credentials, access entitlements, guest passes, network-session tracking, customer Wi-Fi credentials, and expiring guest Wi-Fi credentials. Household account linking, email verification/recovery, paid-order ownership, direct household Wi-Fi issuance, and direct guest credential issuance are implemented. New family members do not get website accounts. Guests also do not need FastConnect accounts: an administrator creates and shares separate guest Wi-Fi credentials with a 1–5 day expiry. Guest-pass code redemption is intentionally out of scope; the guest-pass table is not an active product flow. Live router session transfer still needs implementation and integration tests. Existing orders and subscriptions are retained; their `customer_id` columns are nullable so historical records are not assigned invented owners.
+
+A successful customer website login revokes the account's prior website session, so signing in on another device signs out the previous browser. This does not disconnect a Wi-Fi session. The database permits one active network session per paid subscription credential, allowing separate subscriptions on the same customer account to be active concurrently. Household Wi-Fi credentials are independent of customer accounts; one-session enforcement for them still belongs in the router integration. These indexes are safety guards, not a substitute for router-side enforcement. The requested one-device-per-subscription and no-hotspot rules still require router-side enforcement. The MikroTik adapter must disconnect the old session for the same credential and confirm the result before a replacement session is considered active.
 
 Apply the migration to a disposable local database first, then run:
 
@@ -155,7 +190,7 @@ Apply the migration to a disposable local database first, then run:
 npm test
 ```
 
-Do not deploy the customer account page as a production sign-in system until email verification, password recovery, abuse controls, account lifecycle flows, privacy terms, and the household/router authorization endpoints are completed and tested.
+Do not treat database entitlements as live Wi-Fi access until router authorization and session transfer are integrated and tested. Configure email delivery and review privacy/account-recovery operations before production use.
 
 
 ### Administrator-managed household access
@@ -166,8 +201,16 @@ The admin portal's `/admin/households.html` page uses these endpoints:
 - `GET /api/admin/households`: list households and active/pending membership counts.
 - `POST /api/admin/households`: create a household for an existing customer; the owner membership is approved immediately.
 - `POST /api/admin/households/:id/members`: add an existing customer as a pending family member.
-- `GET /api/admin/household-memberships`: review membership status.
-- `POST /api/admin/household-memberships/:id/approve`: approve a pending member and create a non-expiring household entitlement.
-- `POST /api/admin/household-memberships/:id/revoke`: revoke the membership and household entitlement.
+- `GET /api/admin/households/:id/wifi-members`: list named household Wi-Fi logins without exposing password hashes or passwords.
+- `POST /api/admin/households/:id/wifi-members`: create a named, non-expiring Wi-Fi login for a family member without creating a customer or website account. The five-character username and password are returned once; only the password hash is stored.
+- `POST /api/admin/household-wifi-credentials/:id/revoke`: revoke a family Wi-Fi login. Any current router session cannot be disconnected until router integration is connected.
+- `POST /api/admin/customers/:id/reset-password`: issue a new one-time password for an active account and revoke its website sessions. This is the recovery route for accounts without email.
+- `POST /api/admin/customers/:id/wifi-credentials`: create or rotate separate Wi-Fi credentials for an active customer. The new password is returned only once and does not change the customer's website password.
+- `GET /api/admin/households/:id/guest-wifi-credentials`: list guest Wi-Fi logins without exposing password hashes or passwords.
+- `POST /api/admin/households/:id/guest-wifi-credentials`: issue a generated, individual guest Wi-Fi username and password for 1–5 days. Guests do not need FastConnect website accounts; the password is returned only once and stored as a hash.
+- `POST /api/admin/guest-wifi-credentials/:id/revoke`: revoke an unexpired guest login. The record is marked revoked, but any existing router session cannot be disconnected until router integration is connected.
+- `GET /api/admin/household-memberships`: review membership status and each member's Wi-Fi username.
+- `POST /api/admin/household-memberships/:id/approve`: approve a pending member and create a non-expiring household entitlement; if the member has no Wi-Fi credentials, separate credentials are created and returned once.
+- `POST /api/admin/household-memberships/:id/revoke`: revoke a family member's membership and household entitlement. The household owner's membership cannot be removed.
 
-Every mutating admin endpoint checks the signed administrator session and request origin. Membership changes are recorded in the account audit log. These records do not yet drive live router access; MikroTik enforcement and reconciliation must be completed before free household access is operational.
+Every mutating admin endpoint checks the signed administrator session and request origin. Membership and guest-credential changes are recorded in the account audit log without recording passwords. Guest credentials expire automatically in the portal's records after their selected 1–5 day period; administrators can revoke them earlier. Temporary passwords are not stored in plaintext; copy them from the creation/reset response and share them privately. Household entitlements do not expire and are separate from paid subscriptions, whose plan durations remain unchanged. These records do not yet drive live router access; MikroTik enforcement and reconciliation must be completed before household or guest Wi-Fi access is operational.

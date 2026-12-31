@@ -80,7 +80,7 @@ function normalizeProviderStatus(status) {
   return null;
 }
 
-async function verifiedStatus(env, transId, order, expectedMedium) {
+async function verifiedStatus(env, transId, order, expectedMedium, expectedUserId = null) {
   const response = await fapshiRequest(
     env,
     `/payment-status/${encodeURIComponent(transId)}`,
@@ -96,6 +96,7 @@ async function verifiedStatus(env, transId, order, expectedMedium) {
   if (
     transaction.transId !== transId ||
     transaction.externalId !== order.reference ||
+    (expectedUserId !== null && transaction.userId !== expectedUserId) ||
     transaction.transType !== "Collection" ||
     !Number.isSafeInteger(transaction.amount) ||
     transaction.amount < 0 ||
@@ -156,14 +157,25 @@ export async function startSandboxPayment(request, env, db, reference) {
   } catch {
     return jsonResponse({ error: "Request body must be valid JSON" }, 400);
   }
-  if (!body || Array.isArray(body) || typeof body.macAddress !== "string") {
-    return jsonResponse({ error: "A valid device MAC address is required" }, 400);
-  }
-  const macAddress = body.macAddress.trim().replaceAll("-", ":").toUpperCase();
-  if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(macAddress)) {
-    return jsonResponse({ error: "A valid device MAC address is required" }, 400);
-  }
   const customer = await getCurrentCustomer(request, db);
+  if (customer && request.headers.get("origin") !== new URL(request.url).origin) {
+    return jsonResponse({ error: "Request origin rejected" }, 403);
+  }
+  if (customer?.mustChangePassword) {
+    return jsonResponse({ error: "Change your temporary password before making a payment request." }, 403);
+  }
+  if (!body || Array.isArray(body) || typeof body !== "object") {
+    return jsonResponse({ error: "Invalid payment request" }, 400);
+  }
+  const macAddress = typeof body.macAddress === "string"
+    ? body.macAddress.trim().replaceAll("-", ":").toUpperCase()
+    : null;
+  if (
+    (body.macAddress !== undefined && !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(macAddress ?? "")) ||
+    (!macAddress && !customer)
+  ) {
+    return jsonResponse({ error: "A valid device MAC address is required" }, 400);
+  }
   if (!configured(env)) {
     return jsonResponse({ error: "Fapshi sandbox credentials are not configured" }, 503);
   }
@@ -227,6 +239,7 @@ export async function startSandboxPayment(request, env, db, reference) {
         amount: order.amount_xaf,
         phone: order.phone_number.replace(/^\+237/, ""),
         medium: order.payment_network === "orange" ? "orange money" : "mobile money",
+        userId: localTransactionId,
         externalId: order.reference,
         message: `FastConnect sandbox order ${order.reference}`,
       }),
@@ -284,24 +297,25 @@ export async function startSandboxPayment(request, env, db, reference) {
 
 export async function checkSandboxPayment(request, env, db, reference) {
   const url = new URL(request.url);
-  const macAddress = url.searchParams
-    .get("mac")
-    ?.trim()
-    .replaceAll("-", ":")
-    .toUpperCase();
-  if (!macAddress || !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(macAddress)) {
+  const suppliedMacAddress = url.searchParams.get("mac");
+  const customer = await getCurrentCustomer(request, db);
+  if (customer?.mustChangePassword) {
+    return jsonResponse({ error: "Change your temporary password before viewing payment status." }, 403);
+  }
+  const macAddress = suppliedMacAddress?.trim().replaceAll("-", ":").toUpperCase() ?? null;
+  if (
+    (suppliedMacAddress !== null && !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(macAddress ?? "")) ||
+    (!macAddress && !customer)
+  ) {
     return jsonResponse({ error: "A valid device MAC address is required" }, 400);
   }
-  const order = await getOrderPayment(db, reference, macAddress);
+  const order = await getOrderPayment(db, reference, macAddress, customer?.id ?? null);
   if (!order) return jsonResponse({ error: "Order not found" }, 404);
   if (!order.provider_transaction_id) {
     return jsonResponse({ paymentStatus: "not_started" });
   }
   if (order.payment_status !== "pending") {
     return jsonResponse({ paymentStatus: order.payment_status });
-  }
-  if (order.provider_transaction_id.startsWith(LOCAL_INTENT_PREFIX)) {
-    return jsonResponse({ paymentStatus: "pending" });
   }
   if (!configured(env)) {
     return jsonResponse({ error: "Fapshi sandbox credentials are not configured" }, 503);
@@ -320,6 +334,49 @@ export async function checkSandboxPayment(request, env, db, reference) {
     .run();
   if (reservation.meta?.changes !== 1) {
     return jsonResponse({ paymentStatus: "pending", retryAfterSeconds: 10 });
+  }
+
+  if (order.provider_transaction_id.startsWith(LOCAL_INTENT_PREFIX)) {
+    const userId = order.provider_transaction_id;
+    const lookup = await fapshiRequest(env, `/transaction/${encodeURIComponent(userId)}`);
+    if (!lookup.ok || !Array.isArray(lookup.body)) {
+      return jsonResponse({ error: "Could not reconcile the payment request yet. Check again shortly." }, 502);
+    }
+
+    const medium = order.payment_network === "orange" ? "orange money" : "mobile money";
+    const attemptTransactions = lookup.body.filter((transaction) => transaction?.userId === userId);
+    const matches = attemptTransactions.filter((transaction) =>
+      transaction?.externalId === order.reference &&
+      transaction?.transType === "Collection" &&
+      transaction?.medium === medium &&
+      transaction?.amount === order.amount_xaf &&
+      typeof transaction?.transId === "string" &&
+      transaction.transId.length > 0 &&
+      transaction.transId.length <= 160,
+    );
+
+    if (attemptTransactions.length === 0) {
+      const checkedAt = new Date().toISOString();
+      await db.prepare(
+        `UPDATE payments SET status = 'failed', status_checked_at = ?
+         WHERE provider_transaction_id = ? AND status = 'pending'`,
+      ).bind(checkedAt, userId).run();
+      return jsonResponse({ paymentStatus: "failed", orderStatus: "pending" });
+    }
+    if (matches.length !== 1) {
+      return jsonResponse({ error: "The provider transaction did not match this order cleanly. Contact the owner before retrying." }, 409);
+    }
+
+    const recovered = await verifiedStatus(env, matches[0].transId, order, medium, userId);
+    if (!recovered) {
+      return jsonResponse({ error: "Could not verify the recovered payment transaction yet. Check again shortly." }, 502);
+    }
+    const reconciliation = await recordVerifiedPaymentResult(db, recovered);
+    return jsonResponse({
+      paymentStatus: reconciliation.paymentStatus ??
+        (reconciliation.outcome === "provisioning_queued" ? "successful" : recovered.status),
+      orderStatus: reconciliation.orderStatus,
+    });
   }
 
   const verified = await verifiedStatus(

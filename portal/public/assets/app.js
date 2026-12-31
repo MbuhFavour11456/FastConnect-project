@@ -84,8 +84,12 @@ async function loadPlans() {
       detail.textContent = plan.description;
       const link = document.createElement('a');
       link.className = 'button full';
-      link.href = `checkout.html?plan=${encodeURIComponent(plan.id)}`;
-      link.textContent = `Choose ${plan.days}-day plan`;
+      const checkoutParams = new URLSearchParams({ plan: plan.id });
+      const macAddress = getDeviceMac();
+      if (macAddress) checkoutParams.set('mac', macAddress);
+      const checkoutPath = `/checkout.html?${checkoutParams.toString()}`;
+      link.href = `/account.html?next=${encodeURIComponent(checkoutPath)}`;
+      link.textContent = `Choose ${plan.days}-day bundle`;
       card.append(top, price, detail, link);
       grid.append(card);
     }
@@ -103,11 +107,14 @@ async function setupCheckout() {
   const form = document.querySelector('#checkout-form');
   if (!form) return;
 
+  const message = document.querySelector('#checkout-message');
+  const submit = document.querySelector('#checkout-submit');
+  submit.disabled = true;
   const params = new URLSearchParams(window.location.search);
   const requestedPlan = params.get('plan');
   try {
     const account = await apiRequest('/api/account/session');
-    if (!account.authenticated) {
+    if (!account.authenticated || account.customer?.mustChangePassword) {
       const returnPath = `${window.location.pathname}${window.location.search}`;
       window.location.href = `/account.html?next=${encodeURIComponent(returnPath)}`;
       return;
@@ -123,16 +130,35 @@ async function setupCheckout() {
       : requestedPlan === '30'
         ? '30-day'
         : requestedPlan;
-  const message = document.querySelector('#checkout-message');
   const deviceStatus = document.querySelector('#device-status');
-  const submit = document.querySelector('#checkout-submit');
+  const seatGuidance = document.querySelector('#seat-guidance');
   const macAddress = getDeviceMac();
   let planIsAvailable = false;
 
   if (macAddress) {
-    deviceStatus.textContent = 'Router supplied a device address';
+    deviceStatus.textContent = 'Connection details received';
+    try {
+      const { subscriptions } = await apiRequest('/api/account/subscriptions');
+      const normalizedMac = macAddress.replace(/[^a-f0-9]/gi, '').toLowerCase();
+      const currentSeats = subscriptions
+        .filter((subscription) =>
+          subscription.macAddress?.replace(/[^a-f0-9]/gi, '').toLowerCase() === normalizedMac &&
+          ['active', 'scheduled'].includes(subscription.status) &&
+          new Date(subscription.expiresAt).getTime() > Date.now(),
+        )
+        .sort((a, b) => new Date(b.expiresAt) - new Date(a.expiresAt));
+
+      if (currentSeats.length > 0) {
+        seatGuidance.textContent = `This device already has a subscription through ${formatDate(currentSeats[0].expiresAt)}. This purchase will start after that time.`;
+      } else {
+        seatGuidance.textContent = 'This device has no current paid subscription. Its new seat starts after payment is confirmed and can be used alongside your other devices.';
+      }
+    } catch {
+      seatGuidance.textContent = 'Each device has its own subscription and Wi-Fi sign-in. We could not check this device’s current subscription, so confirm the start time in order status after payment.';
+    }
   } else {
-    deviceStatus.textContent = 'Waiting for Wi-Fi router details';
+    deviceStatus.textContent = 'Open checkout from Wi-Fi sign-in';
+    seatGuidance.textContent = 'Open checkout from Wi-Fi sign-in so this purchase can be matched to the right device.';
   }
 
   if (!planId) {
@@ -165,7 +191,7 @@ async function setupCheckout() {
   if (!macAddress) {
     setMessage(
       message,
-      'No device address came from the router. This test checkout is available only after the Wi-Fi portal supplies it.',
+      'Open the plans page from Wi-Fi sign-in to continue checkout.',
     );
   }
 
@@ -187,7 +213,7 @@ async function setupCheckout() {
       '[data-network][aria-pressed="true"]',
     );
     submit.disabled = true;
-    setMessage(message, 'Creating a sandbox order and payment request…');
+    setMessage(message, 'Sending your payment request…');
 
     try {
       const order = await apiRequest('/api/account/orders', {
@@ -197,6 +223,8 @@ async function setupCheckout() {
           macAddress,
           phoneNumber: document.querySelector('#phone-number').value,
           paymentNetwork: selectedNetwork.dataset.network,
+          wifiUsername: document.querySelector('#wifi-username').value,
+          wifiPassword: document.querySelector('#wifi-password').value,
         }),
       });
 
@@ -211,13 +239,13 @@ async function setupCheckout() {
         },
       );
       setMessage(message, payment.message, 'success');
-      submit.textContent = 'Sandbox payment request sent';
+      submit.textContent = 'Payment request sent';
     } catch (error) {
       const statusLink = document.querySelector('#order-status-link');
       if (!statusLink.hidden) {
         setMessage(
           message,
-          `The order was created, but its sandbox payment request could not be started: ${error.message}`,
+          `The order was created, but the payment request could not be started: ${error.message}`,
           'error',
         );
         submit.textContent = 'Order created';
@@ -241,11 +269,14 @@ async function setupStatusPage() {
   const subscriptionDetails = document.querySelector('#subscription-details');
   referenceInput.value = params.get('reference') || '';
   macInput.value = params.get('mac') || '';
+  if (referenceInput.value && macInput.value) {
+    macInput.closest('.field').hidden = true;
+  }
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     resultPanel.hidden = true;
-    setMessage(message, 'Looking up this test order…');
+    setMessage(message, 'Looking up your order…');
 
     try {
       const reference = referenceInput.value.trim();
@@ -289,12 +320,14 @@ async function setupStatusPage() {
       resultPanel.hidden = false;
       setMessage(
         message,
-        currentOrderStatus === 'paid'
-          ? 'Sandbox payment verified. This preview has no router connected, so Wi-Fi access is not provided.'
+        currentOrderStatus === 'paid' && order.subscription?.status === 'scheduled'
+          ? `Payment confirmed. This subscription starts at ${formatDate(order.subscription.startedAt)}. Wi-Fi access is not available on this network right now.`
+          : currentOrderStatus === 'paid'
+            ? 'Payment confirmed. Wi-Fi access is not available on this network right now.'
           : currentOrderStatus === 'pending'
-            ? 'This is a development order. A pending sandbox payment is not proof of payment or Wi-Fi access.'
+            ? 'Your payment is still being confirmed.'
             : '',
-        currentOrderStatus === 'paid' ? 'success' : '',
+        currentOrderStatus === 'paid' ? 'warning' : '',
       );
     } catch (error) {
       setMessage(message, error.message, 'error');
@@ -306,6 +339,35 @@ async function setupStatusPage() {
   }
 }
 
+function setupWifiLogin() {
+  const form = document.querySelector('#wifi-login-form');
+  if (!form) return;
+
+  const message = document.querySelector('#wifi-login-message');
+  const buyBundleLink = document.querySelector('#buy-bundle-link');
+  const macAddress = getDeviceMac();
+  if (macAddress) {
+    buyBundleLink.href = `/index.html?${new URLSearchParams({ mac: macAddress })}`;
+  }
+
+  form.addEventListener('invalid', (event) => {
+    const messageText = event.target.name === 'username'
+      ? 'Enter your Wi-Fi username.'
+      : 'Enter your Wi-Fi password.';
+    setMessage(message, messageText, 'error');
+  }, true);
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    setMessage(
+      message,
+      'Wi-Fi sign-in can’t be completed on this network right now. You can still browse bundles.',
+      'error',
+    );
+  });
+}
+
 loadPlans();
 setupCheckout();
 setupStatusPage();
+setupWifiLogin();

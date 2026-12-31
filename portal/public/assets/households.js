@@ -8,19 +8,30 @@ async function householdRequest(path, options = {}) {
       ...options.headers,
     },
   });
+  const responseText = await response.text();
   let payload = {};
-  try { payload = await response.json(); } catch {}
-  if (!response.ok) throw new Error(payload.error || "The request could not be completed.");
+  if (responseText) {
+    try {
+      payload = JSON.parse(responseText);
+    } catch {
+      throw new Error("The request returned an unexpected response (HTTP " + response.status + ").");
+    }
+  }
+  if (!response.ok) {
+    throw new Error(payload.error || "The request failed (HTTP " + response.status + ").");
+  }
   return payload;
 }
 
 const setHouseholdMessage = (element, message, state = "") => {
   element.textContent = message;
+  element.hidden = !message;
   if (state) element.dataset.state = state;
   else delete element.dataset.state;
 };
 
 const adminMessage = document.querySelector("#admin-message");
+let selectedHouseholdId = "";
 
 function cell(text, className = "") {
   const element = document.createElement("td");
@@ -39,125 +50,222 @@ function emptyRow(body, columns, message) {
   body.replaceChildren(row);
 }
 
+function formatDate(value, includeTime = false) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("en", {
+    dateStyle: "medium",
+    ...(includeTime ? { timeStyle: "short" } : {}),
+    timeZone: "Africa/Douala",
+  }).format(date);
+}
+
+function showCredentials(credentials) {
+  document.querySelector("#provisioned-wifi-username").textContent = credentials.wifiUsername || "";
+  document.querySelector("#provisioned-wifi-password").textContent = credentials.wifiPassword || "";
+  document.querySelector("#provisioned-credentials").hidden =
+    !credentials.wifiUsername || !credentials.wifiPassword;
+}
+
+function hideCredentials() {
+  document.querySelector("#provisioned-wifi-username").textContent = "";
+  document.querySelector("#provisioned-wifi-password").textContent = "";
+  document.querySelector("#provisioned-credentials").hidden = true;
+}
+
+function showGuestCredentials(credential) {
+  document.querySelector("#guest-issued-name").textContent = credential.guestName;
+  document.querySelector("#guest-issued-username").textContent = credential.username;
+  document.querySelector("#guest-issued-password").textContent = credential.password;
+  document.querySelector("#guest-issued-expiry").textContent = formatDate(credential.expiresAt, true);
+  document.querySelector("#guest-issued-credentials").hidden = false;
+}
+
+function hideGuestCredentials() {
+  for (const selector of [
+    "#guest-issued-name",
+    "#guest-issued-username",
+    "#guest-issued-password",
+    "#guest-issued-expiry",
+  ]) {
+    document.querySelector(selector).textContent = "";
+  }
+  document.querySelector("#guest-issued-credentials").hidden = true;
+}
+
+async function loadFamilyWifiCredentials() {
+  const body = document.querySelector("#wifi-member-list");
+  const path = "/api/admin/households/" + encodeURIComponent(selectedHouseholdId) + "/wifi-members";
+  const { members } = await householdRequest(path);
+  body.replaceChildren();
+  for (const member of members) {
+    const row = document.createElement("tr");
+    row.append(
+      cell(member.name),
+      cell(member.username),
+      cell(member.status),
+      cell(formatDate(member.createdAt)),
+    );
+    const actionCell = document.createElement("td");
+    if (member.status === "active") {
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "button secondary small";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () => revokeFamilyWifiCredential(member.id));
+      actionCell.append(revoke);
+    } else {
+      actionCell.textContent = "—";
+    }
+    row.append(actionCell);
+    body.append(row);
+  }
+  if (!members.length) emptyRow(body, 5, "No family Wi-Fi logins have been created.");
+}
+
+async function loadGuestCredentials() {
+  const body = document.querySelector("#guest-credential-list");
+  const path = "/api/admin/households/" + encodeURIComponent(selectedHouseholdId) + "/guest-wifi-credentials";
+  const { credentials } = await householdRequest(path);
+  body.replaceChildren();
+  for (const credential of credentials) {
+    const row = document.createElement("tr");
+    row.append(
+      cell(credential.guestName),
+      cell(credential.username),
+      cell(credential.status),
+      cell(formatDate(credential.expiresAt, true)),
+    );
+    const actionCell = document.createElement("td");
+    if (credential.status === "active") {
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "button secondary small";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", () => revokeGuestCredential(credential.id));
+      actionCell.append(revoke);
+    } else {
+      actionCell.textContent = "—";
+    }
+    row.append(actionCell);
+    body.append(row);
+  }
+  if (!credentials.length) emptyRow(body, 5, "No guest Wi-Fi logins have been created.");
+}
+
 async function loadHouseholds() {
-  const [householdData, membershipData, sessionData] = await Promise.all([
+  const [householdData, sessionData] = await Promise.all([
     householdRequest("/api/admin/households"),
-    householdRequest("/api/admin/household-memberships"),
     householdRequest("/api/admin/session"),
   ]);
-
   if (!sessionData.authenticated) {
     window.location.replace("/admin/login.html");
     return;
   }
   document.querySelector("#admin-name").textContent = sessionData.admin.fullName;
 
-  const householdBody = document.querySelector("#household-list");
-  const select = document.querySelector("#household-select");
-  const previousSelection = select.value;
-  householdBody.replaceChildren();
-  select.replaceChildren(new Option("Choose a household", ""));
-
-  for (const household of householdData.households) {
-    const row = document.createElement("tr");
-    row.append(
-      cell(household.name),
-      cell(`${household.owner.name} · ${household.owner.email}`),
-      cell(String(household.activeMembers)),
-      cell(String(household.pendingMembers)),
-      cell(household.status),
-      cell(household.id, "muted"),
-    );
-    householdBody.append(row);
-    select.add(new Option(`${household.name} — ${household.owner.email}`, household.id));
+  const activeHouseholds = householdData.households.filter((household) => household.status === "active");
+  const setupSection = document.querySelector("#family-setup");
+  const workspace = document.querySelector("#family-workspace");
+  if (!activeHouseholds.length) {
+    selectedHouseholdId = "";
+    setupSection.hidden = false;
+    workspace.hidden = true;
+    return;
   }
-  if (previousSelection) select.value = previousSelection;
-  if (!householdData.households.length) emptyRow(householdBody, 6, "No households yet.");
+  setupSection.hidden = true;
+  workspace.hidden = false;
 
-  const membershipBody = document.querySelector("#membership-list");
-  membershipBody.replaceChildren();
-  for (const membership of membershipData.memberships) {
-    const row = document.createElement("tr");
-    row.append(
-      cell(membership.customer.name),
-      cell(membership.customer.email),
-      cell(membership.household.name),
-      cell(membership.status),
-      cell(membership.createdAt ? new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "Africa/Douala" }).format(new Date(membership.createdAt)) : "—"),
-    );
-    const actionCell = document.createElement("td");
-    if (membership.status === "pending" || membership.status === "invited") {
-      const approve = document.createElement("button");
-      approve.type = "button";
-      approve.className = "button small";
-      approve.textContent = "Approve";
-      approve.addEventListener("click", () => updateMembership(membership.id, "approve"));
-      actionCell.append(approve);
-    }
-    if (membership.status === "active" || membership.status === "pending" || membership.status === "invited" || membership.status === "suspended") {
-      const revoke = document.createElement("button");
-      revoke.type = "button";
-      revoke.className = "button secondary small";
-      revoke.textContent = "Revoke";
-      revoke.addEventListener("click", () => updateMembership(membership.id, "revoke"));
-      actionCell.append(revoke);
-    }
-    row.append(actionCell);
-    membershipBody.append(row);
+  const householdSelect = document.querySelector("#household-select");
+  const picker = document.querySelector("#household-picker-wrap");
+  const previousSelection = selectedHouseholdId;
+  householdSelect.replaceChildren();
+  for (const household of activeHouseholds) {
+    householdSelect.add(new Option(household.name, household.id));
   }
-  if (!membershipData.memberships.length) emptyRow(membershipBody, 6, "No household memberships yet.");
+  selectedHouseholdId = activeHouseholds.some((household) => household.id === previousSelection)
+    ? previousSelection
+    : activeHouseholds[0].id;
+  householdSelect.value = selectedHouseholdId;
+  picker.hidden = activeHouseholds.length < 2;
+
+  const household = activeHouseholds.find((item) => item.id === selectedHouseholdId);
+  document.querySelector("#family-name").textContent = household.name;
+  document.querySelector("#family-owner").textContent =
+    "Owner: " + (household.owner.name || household.owner.username);
+  const memberCount = Number(household.activeMembers) || 0;
+  document.querySelector("#family-counts").textContent =
+    memberCount + " active family Wi-Fi " + (memberCount === 1 ? "login" : "logins");
+
+  await Promise.all([loadFamilyWifiCredentials(), loadGuestCredentials()]);
 }
 
-async function updateMembership(id, action) {
-  const verb = action === "approve" ? "approve this family member" : "revoke this family member's access";
-  if (!window.confirm(`Are you sure you want to ${verb}?`)) return;
+async function revokeFamilyWifiCredential(credentialId) {
+  if (!window.confirm("Revoke this family Wi-Fi login? Any current connection can only be disconnected after router integration.")) return;
+  hideCredentials();
   try {
-    const result = await householdRequest(`/api/admin/household-memberships/${encodeURIComponent(id)}/${action}`, { method: "POST" });
-    setHouseholdMessage(adminMessage, result.access ? `Membership approved. Access: ${result.access}.` : "Membership access updated.", "success");
+    const path = "/api/admin/household-wifi-credentials/" + encodeURIComponent(credentialId) + "/revoke";
+    const result = await householdRequest(path, { method: "POST" });
+    setHouseholdMessage(adminMessage, result.message, "success");
     await loadHouseholds();
   } catch (error) {
     setHouseholdMessage(adminMessage, error.message, "error");
   }
 }
 
+document.querySelector("#household-select").addEventListener("change", async (event) => {
+  selectedHouseholdId = event.currentTarget.value;
+  hideCredentials();
+  hideGuestCredentials();
+  try {
+    await loadHouseholds();
+  } catch (error) {
+    setHouseholdMessage(adminMessage, error.message, "error");
+  }
+});
+
 document.querySelector("#household-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const submit = form.querySelector('button[type="submit"]');
-  const message = document.querySelector("#household-form-message");
   const values = Object.fromEntries(new FormData(form).entries());
   submit.disabled = true;
-  setHouseholdMessage(message, "Creating household…");
+  setHouseholdMessage(adminMessage, "Creating your family space…");
   try {
-    const result = await householdRequest("/api/admin/households", { method: "POST", body: JSON.stringify(values) });
+    const result = await householdRequest("/api/admin/households", {
+      method: "POST",
+      body: JSON.stringify(values),
+    });
     form.reset();
-    setHouseholdMessage(message, `Household created. Owner ${result.household.ownerEmail} has been approved for unlimited household access. Save the household ID from the table for your records.`, "success");
+    setHouseholdMessage(adminMessage, result.household.name + " is ready. Add your first family Wi-Fi login below.", "success");
     await loadHouseholds();
   } catch (error) {
-    setHouseholdMessage(message, error.message, "error");
+    setHouseholdMessage(adminMessage, error.message, "error");
   } finally {
     submit.disabled = false;
   }
 });
 
-document.querySelector("#member-form").addEventListener("submit", async (event) => {
+document.querySelector("#provision-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const submit = form.querySelector('button[type="submit"]');
-  const message = document.querySelector("#member-form-message");
   const values = Object.fromEntries(new FormData(form).entries());
+  hideCredentials();
   submit.disabled = true;
-  setHouseholdMessage(message, "Adding membership request…");
+  setHouseholdMessage(adminMessage, "Creating the family Wi-Fi login…");
   try {
-    const result = await householdRequest(`/api/admin/households/${encodeURIComponent(values.householdId)}/members`, {
+    const path = "/api/admin/households/" + encodeURIComponent(selectedHouseholdId) + "/wifi-members";
+    const result = await householdRequest(path, {
       method: "POST",
-      body: JSON.stringify({ email: values.email }),
+      body: JSON.stringify(values),
     });
-    form.elements.email.value = "";
-    setHouseholdMessage(message, result.message, "success");
+    showCredentials(result.credentials);
+    form.reset();
+    setHouseholdMessage(adminMessage, result.message, "success");
     await loadHouseholds();
   } catch (error) {
-    setHouseholdMessage(message, error.message, "error");
+    setHouseholdMessage(adminMessage, error.message, "error");
   } finally {
     submit.disabled = false;
   }
@@ -166,9 +274,47 @@ document.querySelector("#member-form").addEventListener("submit", async (event) 
 document.querySelector("#household-refresh").addEventListener("click", async () => {
   try {
     await loadHouseholds();
-    setHouseholdMessage(adminMessage, "Household records refreshed.", "success");
+    setHouseholdMessage(adminMessage, "Family details refreshed.", "success");
   } catch (error) {
     setHouseholdMessage(adminMessage, error.message, "error");
+  }
+});
+
+async function revokeGuestCredential(credentialId) {
+  if (!window.confirm("Revoke this guest Wi-Fi login? Any current connection can only be disconnected after router integration.")) return;
+  hideGuestCredentials();
+  try {
+    const path = "/api/admin/guest-wifi-credentials/" + encodeURIComponent(credentialId) + "/revoke";
+    const result = await householdRequest(path, { method: "POST" });
+    setHouseholdMessage(adminMessage, result.message, "success");
+    await loadGuestCredentials();
+  } catch (error) {
+    setHouseholdMessage(adminMessage, error.message, "error");
+  }
+}
+
+document.querySelector("#guest-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector('button[type="submit"]');
+  const values = Object.fromEntries(new FormData(form).entries());
+  hideGuestCredentials();
+  submit.disabled = true;
+  setHouseholdMessage(adminMessage, "Creating guest Wi-Fi credentials…");
+  try {
+    const path = "/api/admin/households/" + encodeURIComponent(selectedHouseholdId) + "/guest-wifi-credentials";
+    const result = await householdRequest(path, {
+      method: "POST",
+      body: JSON.stringify(values),
+    });
+    showGuestCredentials(result.credential);
+    form.reset();
+    setHouseholdMessage(adminMessage, result.message, "success");
+    await loadGuestCredentials();
+  } catch (error) {
+    setHouseholdMessage(adminMessage, error.message, "error");
+  } finally {
+    submit.disabled = false;
   }
 });
 

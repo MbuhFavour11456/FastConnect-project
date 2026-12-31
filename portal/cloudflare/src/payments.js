@@ -93,13 +93,6 @@ export async function recordVerifiedPaymentResult(db, result, clock = () => new 
     result.status === "successful" && result.amountXaf !== order.amount_xaf
       ? "amount_mismatch"
       : result.status;
-  const expiresAt =
-    confirmedAt === null
-      ? null
-      : new Date(
-          new Date(confirmedAt).getTime() + order.days * 24 * 60 * 60 * 1000,
-        ).toISOString();
-
   const paymentWrite = pendingPayment
     ? db
         .prepare(
@@ -171,10 +164,32 @@ export async function recordVerifiedPaymentResult(db, result, clock = () => new 
       .bind(now, order.id, result.providerTransactionId),
     db
       .prepare(
-        `INSERT INTO subscriptions
+        `WITH seat_start AS (
+           SELECT o.id,
+                  CASE WHEN o.customer_id IS NULL THEN ?
+                       ELSE MAX(
+                         ?,
+                         COALESCE(
+                           (SELECT MAX(existing.expires_at)
+                            FROM subscriptions AS existing
+                            WHERE existing.customer_id = o.customer_id
+                              AND existing.device_id = o.device_id
+                              AND existing.status = 'active'
+                              AND existing.expires_at > ?),
+                           ?
+                         )
+                       )
+                  END AS started_at
+           FROM orders AS o
+           WHERE o.id = ?
+         )
+         INSERT INTO subscriptions
            (id, order_id, customer_id, device_id, plan_id, status, started_at, expires_at)
-         SELECT ?, o.id, o.customer_id, o.device_id, o.plan_id, 'active', ?, ?
+         SELECT ?, o.id, o.customer_id, o.device_id, o.plan_id, 'active', seat_start.started_at,
+                strftime('%Y-%m-%dT%H:%M:%fZ', julianday(seat_start.started_at) + plans.days)
          FROM orders AS o
+         JOIN plans ON plans.id = o.plan_id
+         JOIN seat_start ON seat_start.id = o.id
          WHERE o.id = ? AND o.status = 'paid'
            AND EXISTS (
              SELECT 1 FROM payments
@@ -185,11 +200,47 @@ export async function recordVerifiedPaymentResult(db, result, clock = () => new 
            )
          ON CONFLICT(order_id) DO NOTHING`,
       )
-      .bind(subscriptionId, confirmedAt, expiresAt, order.id, result.providerTransactionId),
+      .bind(
+        confirmedAt,
+        confirmedAt,
+        confirmedAt,
+        confirmedAt,
+        order.id,
+        subscriptionId,
+        order.id,
+        result.providerTransactionId,
+      ),
     db
       .prepare(
-        `INSERT INTO router_commands (id, subscription_id, action, status)
-         SELECT ?, subscriptions.id, 'grant', 'pending'
+        `INSERT INTO subscription_wifi_credentials
+           (subscription_id, customer_id, username, password_hash, created_at, updated_at)
+         SELECT subscriptions.id, subscriptions.customer_id,
+                pending_subscription_wifi_credentials.username,
+                pending_subscription_wifi_credentials.password_hash, ?, ?
+         FROM subscriptions
+         JOIN pending_subscription_wifi_credentials
+           ON pending_subscription_wifi_credentials.order_id = subscriptions.order_id
+         WHERE subscriptions.order_id = ?
+           AND subscriptions.status = 'active'
+           AND subscriptions.customer_id IS NOT NULL
+         ON CONFLICT(subscription_id) DO NOTHING`,
+      )
+      .bind(now, now, order.id),
+    db
+      .prepare(
+        `DELETE FROM pending_subscription_wifi_credentials
+         WHERE order_id = ?
+           AND EXISTS (
+             SELECT 1 FROM subscription_wifi_credentials
+             JOIN subscriptions ON subscriptions.id = subscription_wifi_credentials.subscription_id
+             WHERE subscriptions.order_id = pending_subscription_wifi_credentials.order_id
+           )`,
+      )
+      .bind(order.id),
+    db
+      .prepare(
+        `INSERT INTO router_commands (id, subscription_id, action, status, available_at)
+         SELECT ?, subscriptions.id, 'grant', 'pending', subscriptions.started_at
          FROM subscriptions
          WHERE subscriptions.order_id = ? AND subscriptions.status = 'active'
          ON CONFLICT(subscription_id, action) DO NOTHING`,
@@ -229,6 +280,9 @@ export async function recordVerifiedPaymentResult(db, result, clock = () => new 
     )
     .bind(result.providerTransactionId, order.id)
     .first();
+  const subscription = await db.prepare(
+    "SELECT started_at, expires_at FROM subscriptions WHERE order_id = ?",
+  ).bind(order.id).first();
 
   if (paymentWriteCount === 0) {
     return {
@@ -257,6 +311,7 @@ export async function recordVerifiedPaymentResult(db, result, clock = () => new 
   return {
     outcome: "provisioning_queued",
     orderStatus: updatedOrder.status,
-    subscriptionExpiresAt: expiresAt,
+    subscriptionStartsAt: subscription?.started_at ?? null,
+    subscriptionExpiresAt: subscription?.expires_at ?? null,
   };
 }

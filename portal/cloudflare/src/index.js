@@ -6,7 +6,11 @@ import {
   startSandboxPayment,
 } from "./fapshi.js";
 import { expireSubscriptions } from "./subscription-expiry.js";
-import { getCurrentCustomer, handleCustomerAuthRequest } from "./customer-auth.js";
+import {
+  createPasswordHash,
+  getCurrentCustomer,
+  handleCustomerAuthRequest,
+} from "./customer-auth.js";
 import { handleAccountAccessRequest } from "./account-access.js";
 
 const jsonHeaders = {
@@ -61,6 +65,16 @@ function isValidOrderInput(body) {
     (body.deviceName === undefined ||
       (typeof body.deviceName === "string" && body.deviceName.length <= 120))
   );
+}
+
+function normalizeWifiUsername(value) {
+  if (typeof value !== "string") return null;
+  const username = value.trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9._-]{2,31}$/.test(username) ? username : null;
+}
+
+function isValidWifiPassword(value) {
+  return typeof value === "string" && value.length >= 8 && value.length <= 256;
 }
 
 async function checkDatabase(db) {
@@ -129,7 +143,9 @@ async function getOrderStatus(reference, macAddress, db) {
     },
     subscription: order.subscription_status
       ? {
-          status: order.subscription_status,
+          status: order.subscription_status === "active" && order.started_at > new Date().toISOString()
+            ? "scheduled"
+            : order.subscription_status,
           startedAt: order.started_at,
           expiresAt: order.expires_at,
         }
@@ -157,6 +173,15 @@ async function createPendingOrder(request, db, customerId = null) {
   if (!isValidOrderInput(body)) {
     return badRequest("Order details are incomplete or invalid");
   }
+  const wifiUsername = customerId
+    ? normalizeWifiUsername(body.wifiUsername)
+    : null;
+  if (
+    customerId &&
+    (!wifiUsername || !isValidWifiPassword(body.wifiPassword))
+  ) {
+    return badRequest("Enter a valid Wi-Fi username and password.");
+  }
 
   const macAddress = normalizeMacAddress(body.macAddress);
   if (!macAddress) {
@@ -181,10 +206,35 @@ async function createPendingOrder(request, db, customerId = null) {
     return jsonResponse({ error: "The selected plan is unavailable" }, 422);
   }
 
+  let wifiPasswordHash = null;
+  if (customerId) {
+    const existingUsername = await db
+      .prepare(
+        `SELECT customer_id FROM customer_wifi_credentials
+         WHERE username = ? COLLATE NOCASE
+         UNION ALL
+         SELECT customer_id FROM pending_subscription_wifi_credentials
+         WHERE username = ? COLLATE NOCASE
+         UNION ALL
+         SELECT customer_id FROM subscription_wifi_credentials
+         WHERE username = ? COLLATE NOCASE
+         LIMIT 1`,
+      )
+      .bind(wifiUsername, wifiUsername, wifiUsername)
+      .first();
+    if (existingUsername) {
+      return jsonResponse(
+        { error: "That Wi-Fi username is already in use. Each subscription needs its own username." },
+        409,
+      );
+    }
+    wifiPasswordHash = await createPasswordHash(body.wifiPassword);
+  }
+
   const normalizedDeviceName = body.deviceName?.trim() || null;
   const orderId = crypto.randomUUID();
   const orderReference = `FC-${crypto.randomUUID().replaceAll("-", "").toUpperCase()}`;
-  const results = await db.batch([
+  const statements = [
     db
       .prepare(
         `INSERT OR IGNORE INTO devices (id, device_name, mac_address)
@@ -210,10 +260,47 @@ async function createPendingOrder(request, db, customerId = null) {
         plan.price_xaf,
         macAddress,
       ),
-  ]);
+  ];
+  if (customerId) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO pending_subscription_wifi_credentials
+             (order_id, customer_id, username, password_hash)
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM orders WHERE id = ? AND customer_id = ?
+           )
+           ON CONFLICT(order_id) DO NOTHING`,
+        )
+        .bind(
+          orderId,
+          customerId,
+          wifiUsername,
+          wifiPasswordHash,
+          orderId,
+          customerId,
+        ),
+    );
+  }
+  let results;
+  try {
+    results = await db.batch(statements);
+  } catch (error) {
+    if (customerId && String(error?.message ?? "").includes("UNIQUE constraint failed: pending_subscription_wifi_credentials.username")) {
+      return jsonResponse(
+        { error: "That Wi-Fi username is already in use by another pending purchase. Choose another." },
+        409,
+      );
+    }
+    throw error;
+  }
 
   if (results[1]?.meta?.changes !== 1) {
     return jsonResponse({ error: "This device cannot place an order" }, 403);
+  }
+  if (customerId && results[2]?.meta?.changes !== 1) {
+    throw new Error("Pending Wi-Fi credentials were not saved with the order");
   }
 
   return jsonResponse(
@@ -278,15 +365,15 @@ export default {
       }
     }
 
-    if (isAccountOrdersRoute) {
-      if (request.method !== "POST") {
-        return jsonResponse({ error: "Method not allowed" }, 405, { allow: "POST" });
-      }
+    if (isAccountOrdersRoute && request.method === "POST") {
       try {
         await checkDatabase(env.DB);
         const customer = await getCurrentCustomer(request, env.DB);
         if (!customer) {
           return jsonResponse({ error: "Sign in before creating an order." }, 401);
+        }
+        if (customer.mustChangePassword) {
+          return jsonResponse({ error: "Change your temporary password before creating an order." }, 403);
         }
         return await createPendingOrder(request, env.DB, customer.id);
       } catch (error) {

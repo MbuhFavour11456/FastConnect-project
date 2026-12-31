@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#07111d">
-  <title>FastConnect | Your account</title>
+  <title>FastConnect | Sign in</title>
   <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="tenant-header">
     <a class="brand" href="index.html">
       <span class="brand-mark">F</span>
@@ -16,28 +17,87 @@
     <a class="quiet-link" href="index.html">Internet plans</a>
   </header>
 
-  <main class="tenant-main narrow account-main">
-    <p class="eyebrow">Your FastConnect identity</p>
-    <h1>One account. Your connection.</h1>
-    <p class="lead">Create your personal account to manage subscriptions and, when enabled, join your household's free access program. Your password is never shared with the network administrator.</p>
+  <main id="main-content" class="tenant-main narrow account-main">
+    <h1>Sign in to FastConnect.</h1>
+    <p class="lead">Sign in with your FastConnect account details to manage bundles. Your Wi-Fi username and password are separate and are chosen at checkout.</p>
+
+    <section id="first-login-password-panel" class="surface account-card" hidden>
+      <h2>Set your personal password</h2>
+      <p class="muted">Your administrator gave you a one-time password. Choose a private password before continuing.</p>
+      <form id="first-login-password-form" class="form-stack">
+        <label class="field">New password
+          <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+        </label>
+        <label class="field">Confirm new password
+          <input name="confirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+        </label>
+        <button class="button full" type="submit">Save password</button>
+        <p id="first-login-password-message" class="form-message" role="status" aria-live="polite"></p>
+      </form>
+    </section>
 
     <section id="account-current" class="surface account-current" hidden>
       <p class="status-line">You're signed in</p>
       <h2 id="account-name"></h2>
+      <p id="account-username" class="muted"></p>
       <p id="account-email" class="muted"></p>
-      <p class="field-hint">One account can have one active network session at a time. Signing in on another device replaces the previous web login; router session transfer will be enabled after MikroTik integration.</p>
+      <p class="field-hint">Signing in to this website on another device signs out your previous website session. This is separate from your Wi-Fi connection.</p>
       <section class="surface account-card" aria-labelledby="wifi-access-heading">
         <h2 id="wifi-access-heading">Wi-Fi access</h2>
         <p id="access-message" class="form-message" role="status" aria-live="polite">Checking your subscription…</p>
         <p id="access-details" class="muted"></p>
         <a id="renew-plan-link" class="button secondary full" href="index.html" hidden>Choose a plan</a>
       </section>
+      <section class="surface account-card" aria-labelledby="wifi-credentials-heading">
+        <h2 id="wifi-credentials-heading">Wi-Fi sign-in details</h2>
+        <p id="wifi-credentials-note" class="field-hint">Loading your Wi-Fi sign-in details…</p>
+        <form id="wifi-credentials-form" class="form-stack" hidden>
+          <label class="field">Wi-Fi credential
+            <select name="credentialId" id="wifi-credential-picker" required></select>
+          </label>
+          <label class="field">Current FastConnect password
+            <input name="currentPassword" type="password" autocomplete="current-password" maxlength="256" required>
+            <span class="field-hint">Confirm your website account before changing Wi-Fi access.</span>
+          </label>
+          <label class="field">New Wi-Fi password
+            <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+          </label>
+          <label class="field">Confirm new Wi-Fi password
+            <input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+          </label>
+          <button class="button secondary full" type="submit">Update Wi-Fi password</button>
+          <p id="wifi-credentials-message" class="form-message" role="status" aria-live="polite"></p>
+        </form>
+      </section>
       <section class="surface account-card" aria-labelledby="my-subscriptions-heading">
         <h2 id="my-subscriptions-heading">My subscriptions</h2>
+        <p class="field-hint">Each row is one device seat. Scheduled subscriptions begin after the previous subscription for that device ends. Different device seats can run at the same time.</p>
         <p id="subscriptions-message" class="form-message" role="status" aria-live="polite">Loading your subscriptions…</p>
         <div id="customer-subscriptions" class="table-wrap"></div>
       </section>
+      <section class="surface account-card" aria-labelledby="purchase-history-heading">
+        <h2 id="purchase-history-heading">Purchase history</h2>
+        <p class="field-hint">Check each payment here. Retry is available after a failed or expired attempt; a payment awaiting confirmation stays on the same order.</p>
+        <p id="orders-message" class="form-message" role="status" aria-live="polite">Loading your purchases…</p>
+        <div id="customer-orders" class="table-wrap"></div>
+      </section>
       <button id="account-logout" class="button secondary full" type="button">Sign out</button>
+    </section>
+
+    <section id="email-verification-panel" class="surface account-card" hidden>
+      <h2>Verify your email</h2>
+      <p id="email-verification-message" class="form-message" role="status" aria-live="polite"></p>
+    </section>
+
+    <section id="password-reset-panel" class="surface account-card" hidden>
+      <h2>Choose a new password</h2>
+      <form id="password-reset-form" class="form-stack">
+        <label class="field">New password
+          <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
+        </label>
+        <button class="button full" type="submit">Reset password</button>
+        <p id="password-reset-message" class="form-message" role="status" aria-live="polite"></p>
+      </form>
     </section>
 
     <section id="account-forms" class="account-grid">
@@ -45,43 +105,28 @@
         <h2>Welcome back</h2>
         <p class="muted">Sign in to your existing account.</p>
         <form id="login-form" class="form-stack">
-          <label class="field">Email address
-            <input name="email" type="email" autocomplete="email" maxlength="254" required>
+          <label class="field">Username or email
+            <input name="login" type="text" autocomplete="username" spellcheck="false" minlength="3" maxlength="254" required>
           </label>
           <label class="field">Password
-            <input name="password" type="password" autocomplete="current-password" minlength="12" maxlength="256" required>
+            <input name="password" type="password" autocomplete="current-password" maxlength="256" required>
           </label>
           <button class="button full" type="submit">Sign in</button>
           <p id="login-message" class="form-message" role="status" aria-live="polite"></p>
         </form>
-      </section>
-
-      <section class="surface account-card">
-        <h2>Create account</h2>
-        <p class="muted">Use your own account, even if your household will sponsor your access.</p>
-        <form id="register-form" class="form-stack">
-          <label class="field">Full name
-            <input name="fullName" type="text" autocomplete="name" minlength="2" maxlength="100" required>
+        <button id="forgot-password-toggle" class="quiet-link" type="button">Forgot password?</button>
+        <p class="field-hint">Password reset links require an email address. Without one, contact the administrator for a one-time reset password.</p>
+        <form id="forgot-password-form" class="form-stack" hidden>
+          <label class="field">Account email
+            <input name="email" type="email" autocomplete="email" spellcheck="false" maxlength="254" required>
           </label>
-          <label class="field">Email address
-            <input name="email" type="email" autocomplete="email" maxlength="254" required>
-          </label>
-          <label class="field">Cameroon mobile number <span class="muted">(optional)</span>
-            <input name="phoneNumber" type="tel" inputmode="tel" autocomplete="tel" placeholder="+237 6XX XXX XXX" maxlength="24">
-          </label>
-          <label class="field">Create password
-            <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required>
-            <span class="field-hint">Use at least 12 characters. Never reuse your mobile-money PIN.</span>
-          </label>
-          <button class="button full" type="submit">Create account</button>
-          <p id="register-message" class="form-message" role="status" aria-live="polite"></p>
+          <button class="button secondary full" type="submit">Send reset link</button>
+          <p id="forgot-password-message" class="form-message" role="status" aria-live="polite"></p>
         </form>
+        <p class="account-switch">New to FastConnect? <a id="create-account-link" href="create-account.html">Create an account</a></p>
       </section>
     </section>
 
-    <div class="inline-note">
-      <span><strong>Development feature:</strong> account creation and sign-in are being introduced in stages. Email verification, password recovery, household approval, and live router access must be configured and tested before this can be used as a production service.</span>
-    </div>
   </main>
   <script src="assets/account.js" defer></script>
 </body>

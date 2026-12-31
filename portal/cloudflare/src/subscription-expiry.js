@@ -48,12 +48,21 @@ export async function expireSubscriptions(db, now = new Date()) {
       db
         .prepare(
           `INSERT INTO router_commands (id, subscription_id, action, status)
-           SELECT ?, id, 'revoke', 'pending'
-           FROM subscriptions
-           WHERE id = ? AND status = 'expired' AND expired_at = ?
+           SELECT ?, expired.id, 'revoke', 'pending'
+           FROM subscriptions AS expired
+           WHERE expired.id = ? AND expired.status = 'expired' AND expired.expired_at = ?
+             AND NOT EXISTS (
+               SELECT 1 FROM subscriptions AS next_subscription
+               WHERE next_subscription.id != expired.id
+                 AND next_subscription.customer_id = expired.customer_id
+                 AND next_subscription.device_id = expired.device_id
+                 AND next_subscription.status = 'active'
+                 AND next_subscription.started_at <= ?
+                 AND next_subscription.expires_at > ?
+             )
            ON CONFLICT(subscription_id, action) DO NOTHING`,
         )
-        .bind(crypto.randomUUID(), subscription.id, timestamp),
+        .bind(crypto.randomUUID(), subscription.id, timestamp, timestamp, timestamp),
       db
         .prepare(
           `INSERT INTO audit_logs (id, actor, action, details, created_at)

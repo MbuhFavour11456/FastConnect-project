@@ -14,6 +14,8 @@ Customers can change their Wi-Fi password from the signed-in account page after 
 
 The current admin login policy requires passwords of at least 12 characters. Local admin test credentials follow that policy even when a test-data request sets a shorter limit for tenant credentials. Bootstrap or local seed code must store only a password hash, never plaintext. There is no public first-admin setup page or API. An operator initializes the first admin from an interactive terminal with npm run admin:create -- --local (or explicitly --remote); the command inserts only while the admins table is empty, and normal sign-in is used afterward.
 
+Cloudflare Workers Web Crypto rejects PBKDF2 iteration counts above 100,000. Customer password hashing and verification must stay within that runtime limit; keep a regression assertion so Node-only tests do not miss this Worker constraint.
+
 The network owner can provision one separate, non-expiring Wi-Fi login for each family member. Family members do not need FastConnect website accounts; the household flow stores only a name and Wi-Fi credential. Family access is free because they own the network. Keep access individual and revocable; do not replace it with a shared family login.
 
 Admin-generated family Wi-Fi usernames and passwords are each exactly five characters, generated independently with cryptographic randomness from uppercase letters, lowercase letters, and digits. Exclude visually ambiguous `I`, `O`, `l`, `o`, `0`, and `1`; use unbiased character selection. Store only password hashes and show the credentials once. This short format does not apply to paid checkout credentials. Expiring guest Wi-Fi credentials use the same five-character username and password format as family credentials and keep their separate 1–5 day expiry. Router integration must enforce login throttling or lockout because five-character Wi-Fi passwords have limited guessing resistance.
@@ -41,9 +43,19 @@ Before editing, inspect `git status` and relevant diffs. Existing uncommitted ch
 
 The portal and database foundation are in progress, but live router authorization is not connected. Current account, subscription, household, and entitlement records do not by themselves grant Wi-Fi access. Subscription expiry can queue router commands, but they remain queued until a router integration exists.
 
-Continue with work that can be completed and reviewed without a live router: account and checkout flows, plans, payment state, household administration, entitlement lifecycle, captive-portal UX, security, and tests. Keep router integration points explicit and testable. Do not invent router responses or mark a network session active as if a real router confirmed it.
+Complete the router-independent staging review and payment/account checks before beginning router integration. MikroTik integration is the final major implementation phase. Until the user explicitly starts that phase, do not write or apply router-specific code or configuration. Keep existing integration points explicit and testable. Do not invent router responses or mark a network session active as if a real router confirmed it.
 
-Project documentation refers to a future MikroTik integration. Confirm the actual model, RouterOS version, topology, and supported enforcement behavior before writing or applying router-specific configuration. Anti-tethering and single-session enforcement must be verified on the real network; router behavior can vary by configuration and client device.
+Known hardware: MikroTik hAP lite (RB941-2nD), running RouterOS 6.49.21. Network topology and existing Hotspot configuration are not yet confirmed. Before the final integration phase, confirm the WAN/LAN port layout, any separate access points, and supported enforcement behavior. Anti-tethering and single-session enforcement must be verified on the real network; router behavior can vary by configuration and client device.
+
+## Current staging acceptance handoff (2026-12-30)
+
+- Staging Worker URL: `https://fastconnect-dev.mbuhfavour9.workers.dev`. Router integration has not started, and no router configuration was changed.
+- Staging acceptance exercised customer registration, sign-in, plan selection, sandbox payment polling, and purchase history. A sandbox checkout completed successfully and its order/subscription state appeared as paid/active. This is not a real payment and does not grant live Wi-Fi access while router integration is absent.
+- Staging exposed a Cloudflare Web Crypto limit: PBKDF2 iteration counts above 100,000 fail. Customer password hashing now uses 100,000 iterations, and a Worker test asserts the stored hash format. The fix is deployed to staging as Worker version `388993b3-2cc3-42c9-8054-6b7133c0eab6`.
+- Verification after the hashing fix: Cloudflare Worker suite passed 45/45; source/test syntax checks and `git diff --check` passed.
+- Fapshi sandbox initiation and status polling succeeded. Worker secret names are configured, but the Fapshi dashboard webhook URL/secret match has not been confirmed. Polling worked, so this is a follow-up rather than a blocker for the router-independent review. Never record secret values here.
+- Remaining staging review: admin-authenticated household family/guest flows have been exercised on staging (household creation, one family Wi-Fi member issued then revoked, one 3-day guest Wi-Fi credential issued then revoked). The admin sign-in now works. Public route checks returned expected responses, but a visual browser review was not completed.
+- Next step: complete the outstanding router-independent acceptance checks (visual browser review of public routes and Fapshi dashboard webhook URL/secret confirmation). Start router integration only when the user explicitly moves the project into that phase.
 
 ## Integrations and operational boundaries
 

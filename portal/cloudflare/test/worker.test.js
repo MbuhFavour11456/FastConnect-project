@@ -2147,6 +2147,10 @@ test("customers can register without email and a new sign-in replaces the previo
     assert.equal(registered.customer.username, "no-email-user");
     assert.equal(registered.customer.email, null);
     assert.equal(registered.emailVerification, "not_provided");
+    const passwordHash = database
+      .prepare("SELECT password_hash FROM customers WHERE username = ?")
+      .get("no-email-user").password_hash;
+    assert.match(passwordHash, /^pbkdf2-sha256\$100000\$/);
 
     const secondRegistration = await worker.fetch(
       new Request(`${origin}/api/account/register`, {

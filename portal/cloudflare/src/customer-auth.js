@@ -6,7 +6,7 @@ const jsonHeaders = {
 const SESSION_SECONDS = 60 * 60 * 24 * 14;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_FAILURES = 5;
-const PASSWORD_ITERATIONS = 210_000;
+const PASSWORD_ITERATIONS = 100_000;
 const MAX_BODY_BYTES = 4096;
 const encoder = new TextEncoder();
 
